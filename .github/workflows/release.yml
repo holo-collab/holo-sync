@@ -66,7 +66,7 @@ jobs:
           path: dist/holo-sync-server-*
 
   build-macos:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -158,6 +158,7 @@ jobs:
 
   publish:
     needs: [build-linux-x86_64, build-linux-aarch64, build-macos, build-android-arm64, build-openwrt-mipsel]
+    if: ${{ !cancelled() && needs.build-linux-x86_64.result == 'success' && needs.build-linux-aarch64.result == 'success' && needs.build-android-arm64.result == 'success' && needs.build-openwrt-mipsel.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -166,8 +167,17 @@ jobs:
           merge-multiple: true
       - name: Generate SHA256SUMS
         working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
+          if [ "${{ needs.build-macos.result }}" != "success" ] && gh release download "$TAG" -p SHA256SUMS -O old.sums --repo "${{ github.repository }}" 2>/dev/null; then
+            grep 'holo-sync-server-macos-' old.sums >> SHA256SUMS.keep || true
+            rm -f old.sums
+          fi
           sha256sum holo-sync-server-* > SHA256SUMS
+          [ -f SHA256SUMS.keep ] && cat SHA256SUMS.keep >> SHA256SUMS && rm -f SHA256SUMS.keep
+          sort -u -k2,2 SHA256SUMS -o SHA256SUMS
           cat SHA256SUMS
       - name: Publish GitHub Release
         env:
