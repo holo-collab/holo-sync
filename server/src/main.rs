@@ -151,23 +151,41 @@ fn valid_vault_id(id: &str) -> bool {
     (16..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn header_value(req: &Request, name: &str) -> Option<String> {
+pub struct ApiResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+fn hdr<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn api_json<T: Serialize>(status: u16, val: &T) -> ApiResponse {
+    ApiResponse {
+        status,
+        body: serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec()),
+    }
+}
+
+fn api_err(status: u16, msg: &str) -> ApiResponse {
+    api_json(status, &ErrorBody { error: msg })
+}
+
+fn tiny_headers(req: &Request) -> Vec<(String, String)> {
     req.headers()
         .iter()
-        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-        .map(|h| h.value.as_str().to_string())
+        .map(|h| (h.field.as_str().as_str().to_string(), h.value.as_str().to_string()))
+        .collect()
 }
 
-fn json_response<T: Serialize>(status: u16, val: &T) -> Response<std::io::Cursor<Vec<u8>>> {
-    let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
-    Response::from_data(body)
-        .with_status_code(StatusCode(status))
+fn into_tiny_response(r: ApiResponse) -> Response<std::io::Cursor<Vec<u8>>> {
+    Response::from_data(r.body)
+        .with_status_code(StatusCode(r.status))
         .with_header(Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap())
         .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
-}
-
-fn err_response(status: u16, msg: &str) -> Response<std::io::Cursor<Vec<u8>>> {
-    json_response(status, &ErrorBody { error: msg })
 }
 
 pub fn open_db(path: &Path) -> rusqlite::Result<Connection> {
@@ -268,10 +286,14 @@ fn query_param(url: &str, key: &str) -> Option<String> {
     None
 }
 
-fn client_ip(req: &Request) -> String {
-    header_value(req, "cf-connecting-ip")
-        .or_else(|| header_value(req, "x-forwarded-for").and_then(|s| s.split(',').next().map(str::trim).map(str::to_string)))
-        .or_else(|| req.remote_addr().map(|a| a.ip().to_string()))
+fn client_ip_from(headers: &[(String, String)], remote_ip: Option<&str>) -> String {
+    hdr(headers, "cf-connecting-ip")
+        .map(str::to_string)
+        .or_else(|| {
+            hdr(headers, "x-forwarded-for")
+                .and_then(|s| s.split(',').next().map(str::trim).map(str::to_string))
+        })
+        .or_else(|| remote_ip.map(str::to_string))
         .unwrap_or_else(|| "unknown".to_string())
 }
 
@@ -305,67 +327,82 @@ fn clear_auth_failures(state: &AppState, ip: &str) {
     state.auth_failures.lock().unwrap().remove(ip);
 }
 
-fn authorize(req: &Request, state: &AppState, ip: &str, now: i64) -> Result<(String, String), Response<std::io::Cursor<Vec<u8>>>> {
+fn authorize_headers(
+    headers: &[(String, String)],
+    state: &AppState,
+    ip: &str,
+    now: i64,
+) -> Result<(String, String), ApiResponse> {
     if is_rate_limited(state, ip, now) {
-        return Err(err_response(429, "Too many failed auth attempts; try again later"));
+        return Err(api_err(429, "Too many failed auth attempts; try again later"));
     }
     if let Some(required) = state.access_key.as_deref().filter(|k| !k.is_empty()) {
-        let provided = header_value(req, "x-holo-access").unwrap_or_default();
-        if !timing_safe_eq(&provided, required) {
+        let provided = hdr(headers, "x-holo-access").unwrap_or_default();
+        if !timing_safe_eq(provided, required) {
             record_auth_failure(state, ip, now);
-            return Err(err_response(403, "Invalid server access key"));
+            return Err(api_err(403, "Invalid server access key"));
         }
     }
-    let vault_id = header_value(req, "x-holo-vault")
+    let vault_id = hdr(headers, "x-holo-vault")
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
     if !valid_vault_id(&vault_id) {
-        return Err(err_response(400, "Missing or invalid X-Holo-Vault header"));
+        return Err(api_err(400, "Missing or invalid X-Holo-Vault header"));
     }
-    let auth = header_value(req, "authorization").unwrap_or_default();
+    let auth = hdr(headers, "authorization").unwrap_or_default();
     let token = auth.strip_prefix("Bearer ").map(str::trim).unwrap_or("");
     if token.len() < 16 {
         record_auth_failure(state, ip, now);
-        return Err(err_response(401, "Missing Bearer token"));
+        return Err(api_err(401, "Missing Bearer token"));
     }
     Ok((vault_id, sha256_hex(token)))
 }
 
-pub fn handle_request(mut req: Request, state: &AppState) {
-    let raw_url = req.url().to_string();
+enum Preflight {
+    Done(ApiResponse),
+    NeedPostBody {
+        vault_id: String,
+        auth_hash: String,
+        ip: String,
+    },
+}
+
+fn preflight_request(
+    method: &str,
+    raw_url: &str,
+    headers: &[(String, String)],
+    body_len_hint: Option<usize>,
+    remote_ip: Option<&str>,
+    state: &AppState,
+) -> Preflight {
     let path = raw_url.split('?').next().unwrap_or("/").trim_end_matches('/');
     let path = if path.is_empty() { "/" } else { path };
 
-    if *req.method() == Method::Get && (path == "/v1/health" || path == "/") {
-        let _ = req.respond(json_response(
+    if method == "GET" && (path == "/v1/health" || path == "/") {
+        return Preflight::Done(api_json(
             200,
             &serde_json::json!({ "ok": true, "server": "holo-sync", "backend": "sqlite-rust", "version": 1 }),
         ));
-        return;
     }
 
     if path != "/v1/sync" {
-        let _ = req.respond(err_response(404, "Not found"));
-        return;
+        return Preflight::Done(api_err(404, "Not found"));
     }
 
     let now = now_ms();
-    let ip = client_ip(&req);
-    let (vault_id, auth_hash) = match authorize(&req, state, &ip, now) {
+    let ip = client_ip_from(headers, remote_ip);
+    let (vault_id, auth_hash) = match authorize_headers(headers, state, &ip, now) {
         Ok(ok) => ok,
-        Err(resp) => {
-            let _ = req.respond(resp);
-            return;
-        }
+        Err(resp) => return Preflight::Done(resp),
     };
 
-    if *req.method() == Method::Get {
-        let since = query_param(&raw_url, "since")
+    if method == "GET" {
+        let since = query_param(raw_url, "since")
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0)
             .max(0);
-        let device = query_param(&raw_url, "device").filter(|s| !s.is_empty());
+        let device = query_param(raw_url, "device").filter(|s| !s.is_empty());
 
         let conn = state.db.lock().unwrap();
         let vault: Option<(String, i64)> = conn
@@ -376,88 +413,70 @@ pub fn handle_request(mut req: Request, state: &AppState) {
             )
             .ok();
         let Some((stored_hash, head_seq)) = vault else {
-            let _ = req.respond(json_response(
+            return Preflight::Done(api_json(
                 200,
                 &SyncGetResponse { head_seq: 0, snapshot: None, deltas: Vec::new() },
             ));
-            return;
         };
         if !timing_safe_eq(&stored_hash, &auth_hash) {
             record_auth_failure(state, &ip, now);
-            let _ = req.respond(err_response(401, "Wrong sync passphrase for this vault"));
-            return;
+            return Preflight::Done(api_err(401, "Wrong sync passphrase for this vault"));
         }
         clear_auth_failures(state, &ip);
         let res = load_snapshot_and_deltas(&conn, &vault_id, since, device.as_deref());
         if state.low_ram {
             let _ = conn.execute_batch("PRAGMA shrink_memory;");
         }
-        match res {
-            Ok((snapshot, deltas)) => {
-                let _ = req.respond(json_response(200, &SyncGetResponse { head_seq, snapshot, deltas }));
-            }
-            Err(_) => {
-                let _ = req.respond(err_response(500, "Database read error"));
-            }
-        }
-        return;
+        return Preflight::Done(match res {
+            Ok((snapshot, deltas)) => api_json(200, &SyncGetResponse { head_seq, snapshot, deltas }),
+            Err(_) => api_err(500, "Database read error"),
+        });
     }
 
-    if *req.method() != Method::Post {
-        let _ = req.respond(err_response(405, "Method not allowed"));
-        return;
+    if method != "POST" {
+        return Preflight::Done(api_err(405, "Method not allowed"));
     }
 
-    let max_body = state.max_body_bytes;
-    if let Some(len) = req.body_length() {
-        if len > max_body {
-            let _ = req.respond(err_response(413, "Request body exceeds limit"));
-            return;
+    if let Some(len) = body_len_hint {
+        if len > state.max_body_bytes {
+            return Preflight::Done(api_err(413, "Request body exceeds limit"));
         }
     }
 
-    let mut body_bytes = Vec::new();
-    if req
-        .as_reader()
-        .take((max_body + 1) as u64)
-        .read_to_end(&mut body_bytes)
-        .is_err()
-    {
-        let _ = req.respond(err_response(400, "Unreadable request body"));
-        return;
-    }
-    if body_bytes.len() > max_body {
-        let _ = req.respond(err_response(413, "Request body exceeds limit"));
-        return;
+    Preflight::NeedPostBody { vault_id, auth_hash, ip }
+}
+
+fn finish_post_sync(
+    vault_id: String,
+    auth_hash: String,
+    ip: String,
+    body_bytes: Vec<u8>,
+    state: &AppState,
+) -> ApiResponse {
+    if body_bytes.len() > state.max_body_bytes {
+        return api_err(413, "Request body exceeds limit");
     }
     let body: SyncPostRequest = match serde_json::from_slice(&body_bytes) {
         Ok(b) => b,
-        Err(_) => {
-            let _ = req.respond(err_response(400, "Invalid JSON body"));
-            return;
-        }
+        Err(_) => return api_err(400, "Invalid JSON body"),
     };
     // Free the raw upload buffer before loading or serializing any response snapshot.
     drop(body_bytes);
     let device_id = body.device_id.trim().to_string();
     if device_id.is_empty() || device_id.len() > 64 {
-        let _ = req.respond(err_response(400, "Invalid device_id"));
-        return;
+        return api_err(400, "Invalid device_id");
     }
     if body.deltas.len() > MAX_DELTAS_PER_BATCH {
-        let _ = req.respond(err_response(413, "Too many deltas in one request"));
-        return;
+        return api_err(413, "Too many deltas in one request");
     }
     for d in &body.deltas {
         if d.client_id.is_empty() || d.client_id.len() > 80 || d.cipher_b64.len() > MAX_DELTA_CHARS {
-            let _ = req.respond(err_response(400, "Invalid delta payload"));
-            return;
+            return api_err(400, "Invalid delta payload");
         }
     }
     if let Some(s) = body.snapshot.as_ref() {
         if s.cipher_b64.len() > state.max_snapshot_chars {
-            let _ = req.respond(err_response(413, "Snapshot exceeds limit"));
-            return;
+            return api_err(413, "Snapshot exceeds limit");
         }
     }
 
@@ -466,10 +485,7 @@ pub fn handle_request(mut req: Request, state: &AppState) {
     let mut conn = state.db.lock().unwrap();
     let tx = match conn.transaction() {
         Ok(t) => t,
-        Err(_) => {
-            let _ = req.respond(err_response(500, "Database transaction error"));
-            return;
-        }
+        Err(_) => return api_err(500, "Database transaction error"),
     };
 
     let existing_vault: Option<(String, i64)> = tx
@@ -486,21 +502,18 @@ pub fn handle_request(mut req: Request, state: &AppState) {
         None => {
             if let Some(allowed) = &state.allowed_vaults {
                 if !allowed.contains(&vault_id) {
-                    let _ = req.respond(err_response(403, "Vault not allowed on this server"));
-                    return;
+                    return api_err(403, "Vault not allowed on this server");
                 }
             }
             if !state.allow_new_vaults {
-                let _ = req.respond(err_response(403, "New vault creation is disabled on this server"));
-                return;
+                return api_err(403, "New vault creation is disabled on this server");
             }
             if state.max_vaults > 0 {
                 let n: i64 = tx
                     .query_row("SELECT COUNT(*) FROM vaults", [], |r| r.get(0))
                     .unwrap_or(0);
                 if n as usize >= state.max_vaults {
-                    let _ = req.respond(err_response(403, "Maximum vault limit reached on this server"));
-                    return;
+                    return api_err(403, "Maximum vault limit reached on this server");
                 }
             }
             let _ = tx.execute(
@@ -513,17 +526,13 @@ pub fn handle_request(mut req: Request, state: &AppState) {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             ) {
                 Ok(v) => v,
-                Err(_) => {
-                    let _ = req.respond(err_response(500, "Vault lookup error"));
-                    return;
-                }
+                Err(_) => return api_err(500, "Vault lookup error"),
             }
         }
     };
     if !timing_safe_eq(&stored_hash, &auth_hash) {
         record_auth_failure(state, &ip, now);
-        let _ = req.respond(err_response(401, "Wrong sync passphrase for this vault"));
-        return;
+        return api_err(401, "Wrong sync passphrase for this vault");
     }
     clear_auth_failures(state, &ip);
 
@@ -553,8 +562,7 @@ pub fn handle_request(mut req: Request, state: &AppState) {
             )
             .is_err()
         {
-            let _ = req.respond(err_response(500, "Database write error"));
-            return;
+            return api_err(500, "Database write error");
         }
     }
 
@@ -575,8 +583,7 @@ pub fn handle_request(mut req: Request, state: &AppState) {
                 )
                 .is_err()
         {
-            let _ = req.respond(err_response(500, "Snapshot write error"));
-            return;
+            return api_err(500, "Snapshot write error");
         }
     }
 
@@ -588,8 +595,7 @@ pub fn handle_request(mut req: Request, state: &AppState) {
     }
 
     if tx.commit().is_err() {
-        let _ = req.respond(err_response(500, "Commit failed"));
-        return;
+        return api_err(500, "Commit failed");
     }
 
     let res = load_snapshot_and_deltas(&conn, &vault_id, since, Some(&device_id));
@@ -597,16 +603,44 @@ pub fn handle_request(mut req: Request, state: &AppState) {
         let _ = conn.execute_batch("PRAGMA shrink_memory;");
     }
     match res {
-        Ok((snapshot, deltas)) => {
-            let _ = req.respond(json_response(
-                200,
-                &SyncPostResponse { head_seq, acked, snapshot, deltas },
-            ));
-        }
-        Err(_) => {
-            let _ = req.respond(err_response(500, "Database read error"));
-        }
+        Ok((snapshot, deltas)) => api_json(200, &SyncPostResponse { head_seq, acked, snapshot, deltas }),
+        Err(_) => api_err(500, "Database read error"),
     }
+}
+
+pub fn handle_request(mut req: Request, state: &AppState) {
+    let raw_url = req.url().to_string();
+    let method = match *req.method() {
+        Method::Get => "GET",
+        Method::Post => "POST",
+        _ => "OTHER",
+    };
+    let headers = tiny_headers(&req);
+    let remote_ip = req.remote_addr().map(|a| a.ip().to_string());
+    let resp = match preflight_request(
+        method,
+        &raw_url,
+        &headers,
+        req.body_length(),
+        remote_ip.as_deref(),
+        state,
+    ) {
+        Preflight::Done(r) => r,
+        Preflight::NeedPostBody { vault_id, auth_hash, ip } => {
+            let mut body_bytes = Vec::new();
+            if req
+                .as_reader()
+                .take((state.max_body_bytes + 1) as u64)
+                .read_to_end(&mut body_bytes)
+                .is_err()
+            {
+                api_err(400, "Unreadable request body")
+            } else {
+                finish_post_sync(vault_id, auth_hash, ip, body_bytes, state)
+            }
+        }
+    };
+    let _ = req.respond(into_tiny_response(resp));
 }
 
 fn env_bool(name: &str, default: bool) -> bool {
@@ -638,6 +672,185 @@ pub fn serve_state(bind: &str, state: AppState) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "cloudflare-tunnel")]
+mod cf {
+    use super::*;
+    use futures_util::io::AsyncReadExt;
+    use libcfd::{
+        Body, EdgeConnector, EdgeOptions, HttpOrigin, HttpResponder, NamedTunnel, Origin,
+        QuickTunnelOptions, RemoteConfiguration, Request as CfRequest, Response as CfResponse,
+        Transport, Tunnel,
+    };
+
+    #[derive(Clone)]
+    struct SyncOrigin {
+        state: AppState,
+    }
+
+    fn cf_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
+        headers
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str().to_string(), s.to_string())))
+            .collect()
+    }
+
+    fn into_cf_response(r: ApiResponse) -> CfResponse {
+        let status = http::StatusCode::from_u16(r.status).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        headers.insert(
+            http::header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store"),
+        );
+        CfResponse::new(status, headers, Body::from_bytes(r.body))
+    }
+
+    impl HttpOrigin for SyncOrigin {
+        fn handle(&self, request: CfRequest, respond: HttpResponder) {
+            let state = self.state.clone();
+            tokio::spawn(async move {
+                let method = match request.method {
+                    http::Method::GET => "GET",
+                    http::Method::POST => "POST",
+                    _ => "OTHER",
+                };
+                let raw_url = request
+                    .uri
+                    .path_and_query()
+                    .map(|pq| pq.as_str().to_string())
+                    .unwrap_or_else(|| "/".to_string());
+                let headers = cf_headers(&request.headers);
+                let len_hint = request.body.size_hint().map(|n| n as usize);
+
+                let st_pre = state.clone();
+                let pre = tokio::task::spawn_blocking(move || {
+                    preflight_request(method, &raw_url, &headers, len_hint, None, &st_pre)
+                })
+                .await;
+
+                let pre = match pre {
+                    Ok(p) => p,
+                    Err(_) => {
+                        respond.send(into_cf_response(api_err(500, "Internal sync error")));
+                        return;
+                    }
+                };
+
+                let resp = match pre {
+                    Preflight::Done(r) => r,
+                    Preflight::NeedPostBody { vault_id, auth_hash, ip } => {
+                        let max_body = state.max_body_bytes;
+                        let mut body_bytes = Vec::new();
+                        if request
+                            .body
+                            .take((max_body + 1) as u64)
+                            .read_to_end(&mut body_bytes)
+                            .await
+                            .is_err()
+                        {
+                            api_err(400, "Unreadable request body")
+                        } else {
+                            let st_post = state.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                finish_post_sync(vault_id, auth_hash, ip, body_bytes, &st_post)
+                            })
+                            .await
+                            {
+                                Ok(r) => r,
+                                Err(_) => api_err(500, "Internal sync error"),
+                            }
+                        }
+                    }
+                };
+                respond.send(into_cf_response(resp));
+            });
+        }
+    }
+
+    pub fn run_tunnel(
+        token_or_path: Option<String>,
+        quick: bool,
+        transport_name: &str,
+        state: AppState,
+    ) -> Result<(), String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))?;
+
+        let transport = match transport_name.trim().to_ascii_lowercase().as_str() {
+            "h2" | "http2" => Transport::H2,
+            "quic" => Transport::Quic,
+            _ => Transport::Auto,
+        };
+
+        rt.block_on(async move {
+            let mut delay_secs = 5u64;
+            loop {
+                let step = async {
+                    let (tunnel, label) = if let Some(ref spec) = token_or_path {
+                        let path = Path::new(spec);
+                        let named = if path.is_file() {
+                            NamedTunnel::from_credentials_file(path)
+                        } else {
+                            NamedTunnel::from_token(spec)
+                        }
+                        .map_err(|e| format!("cloudflare tunnel credentials: {e}"))?;
+                        let id = named.tunnel_identifier.clone();
+                        (Tunnel::named(named), format!("named tunnel {id}"))
+                    } else if quick {
+                        let qt = libcfd::create_quick_tunnel(&QuickTunnelOptions::default())
+                            .await
+                            .map_err(|e| format!("create quick tunnel: {e}"))?;
+                        let url = qt.url().to_string();
+                        eprintln!("holo-sync cloudflare quick url: {url}");
+                        (Tunnel::quick(qt), url)
+                    } else {
+                        return Ok(());
+                    };
+
+                    let on_cfg = Arc::new(move |cfg: RemoteConfiguration| {
+                        for h in &cfg.hostnames {
+                            eprintln!("holo-sync cloudflare routed: https://{h}");
+                        }
+                    });
+                    eprintln!("holo-sync starting cloudflare edge connector ({label})");
+                    let connector = EdgeConnector::new(EdgeOptions {
+                        transport,
+                        on_remote_configuration: Some(on_cfg),
+                        ..EdgeOptions::default()
+                    });
+                    let shutdown = async {
+                        let _ = tokio::signal::ctrl_c().await;
+                    };
+                    connector
+                        .run(tunnel, Origin::http(SyncOrigin { state: state.clone() }), shutdown)
+                        .await
+                        .map_err(|e| format!("cloudflare tunnel error: {e}"))
+                };
+
+                match step.await {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        if token_or_path.is_some() && err.starts_with("cloudflare tunnel credentials:") {
+                            return Err(err);
+                        }
+                        eprintln!("holo-sync {err}; retrying in {delay_secs}s");
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(delay_secs)) => {}
+                            _ = tokio::signal::ctrl_c() => return Ok(()),
+                        }
+                        delay_secs = (delay_secs * 2).min(60);
+                    }
+                }
+            }
+        })
+    }
 }
 
 fn main() {
@@ -699,9 +912,49 @@ fn main() {
     state.low_ram = low_ram;
     state.max_body_bytes = max_body_bytes;
     state.max_snapshot_chars = max_snapshot_chars;
-    if let Err(e) = serve_state(&bind, state) {
-        eprintln!("holo-sync error: {e}");
-        std::process::exit(1);
+
+    let cf_token = std::env::var("SYNC_CF_TOKEN").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let cf_quick = env_bool("SYNC_CF_QUICK", false);
+    let cf_transport = std::env::var("SYNC_CF_TRANSPORT").unwrap_or_else(|_| "auto".to_string());
+    let cf_enabled = cf_token.is_some() || cf_quick;
+    let bind_disabled = matches!(
+        bind.trim().to_ascii_lowercase().as_str(),
+        "" | "none" | "off"
+    );
+
+    if cf_enabled {
+        #[cfg(feature = "cloudflare-tunnel")]
+        {
+            if bind_disabled {
+                if let Err(e) = cf::run_tunnel(cf_token, cf_quick, &cf_transport, state) {
+                    eprintln!("holo-sync error: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            let st_cf = state.clone();
+            let _ = std::thread::Builder::new()
+                .name("cf-tunnel".into())
+                .stack_size(512 * 1024)
+                .spawn(move || {
+                    if let Err(e) = cf::run_tunnel(cf_token, cf_quick, &cf_transport, st_cf) {
+                        eprintln!("holo-sync cloudflare tunnel error: {e}");
+                    }
+                });
+        }
+        #[cfg(not(feature = "cloudflare-tunnel"))]
+        {
+            let _ = (cf_token, cf_quick, cf_transport);
+            eprintln!("holo-sync error: SYNC_CF_TOKEN / SYNC_CF_QUICK requires building with --features cloudflare-tunnel");
+            std::process::exit(1);
+        }
+    }
+
+    if !bind_disabled {
+        if let Err(e) = serve_state(&bind, state) {
+            eprintln!("holo-sync error: {e}");
+            std::process::exit(1);
+        }
     }
 }
 

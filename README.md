@@ -103,6 +103,17 @@ SYNC_LOW_RAM=true SYNC_BIND=192.168.1.1:8787 SYNC_DB=/overlay/holo-sync/holo-syn
 
 *(Bind to your router's LAN IP or WireGuard/Tailscale interface rather than exposing plain HTTP to WAN.)*
 
+### Embedded Rust Cloudflare Tunnel (`feat/libcfd-tunnel` experimental)
+Build with `--features cloudflare-tunnel` (powered by [`libcfd`](https://github.com/apersomany/libcfd)) to expose `holo-sync-server` directly over Cloudflare Edge HTTPS inside the same single binary:
+- `SYNC_CF_TOKEN`: Cloudflare Zero Trust tunnel connector token (or path to `credentials.json`)
+- `SYNC_CF_QUICK=true`: Temporary `https://*.trycloudflare.com` tunnel for testing (no domain needed)
+- `SYNC_CF_TRANSPORT=auto|http2|quic`: Edge transport (default `auto`)
+- `SYNC_BIND=none`: Optional; disables the local HTTP listener if you only want the Cloudflare Tunnel
+
+```bash
+SYNC_LOW_RAM=true SYNC_BIND=192.168.1.1:8787 SYNC_ACCESS_KEY="my-secret" SYNC_CF_TOKEN="<token>" ./holo-sync-server
+```
+
 ---
 
 ## Security & Quota Hardening
