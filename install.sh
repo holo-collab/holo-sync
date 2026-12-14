@@ -456,6 +456,27 @@ $SUDO chmod 755 "$BIN_PATH"
 
 say "Installed binary to $BIN_PATH"
 
+write_env_file() {
+    _dest="$1"
+    _low="$2"
+    _def_host="$3"
+    _q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+    {
+        printf 'SYNC_BIND=%s\n' "$(_q "$BIND_ADDR")"
+        printf 'SYNC_DB=%s\n' "$(_q "$DB_PATH")"
+        printf 'SYNC_LOW_RAM=%s\n' "$(_q "$_low")"
+        printf 'SYNC_ALLOW_NEW_VAULTS=%s\n' "$(_q "true")"
+        printf 'SYNC_MAX_VAULTS=%s\n' "$(_q "$MAX_VAULTS")"
+        printf 'SYNC_ACCESS_KEY=%s\n' "$(_q "$ACCESS_KEY")"
+        printf 'SYNC_TS_ENABLED=%s\n' "$(_q "$([ "$TS_ENABLED" = "1" ] && echo true || echo false)")"
+        printf 'SYNC_TS_HOSTNAME=%s\n' "$(_q "${TS_HOSTNAME:-$_def_host}")"
+        printf 'SYNC_TS_PORT=%s\n' "$(_q "$PORT")"
+        printf 'SYNC_TS_AUTH_KEY=%s\n' "$(_q "$TS_AUTH_KEY")"
+        printf 'SYNC_CF_QUICK=%s\n' "$(_q "$([ "$CF_QUICK" = "1" ] && echo true || echo false)")"
+        printf 'SYNC_CF_TOKEN=%s\n' "$(_q "$CF_TOKEN")"
+    } >"$_dest"
+}
+
 # Install and start service per platform
 if [ "$OS_KIND" = "openwrt" ]; then
     INIT_URL="https://raw.githubusercontent.com/$REPO/main/openwrt/holo-sync.init"
@@ -545,20 +566,7 @@ EOF
     /etc/init.d/holo-sync start
 elif [ "$OS_KIND" = "termux" ]; then
     ENV_FILE="$HOME/holo-sync/holo-sync.env"
-    cat <<EOF >"$ENV_FILE"
-SYNC_BIND=$BIND_ADDR
-SYNC_DB=$DB_PATH
-SYNC_LOW_RAM=true
-SYNC_ALLOW_NEW_VAULTS=true
-SYNC_MAX_VAULTS=$MAX_VAULTS
-SYNC_ACCESS_KEY=$ACCESS_KEY
-SYNC_TS_ENABLED=$([ "$TS_ENABLED" = "1" ] && echo true || echo false)
-SYNC_TS_HOSTNAME=${TS_HOSTNAME:-holo-termux}
-SYNC_TS_PORT=$PORT
-SYNC_TS_AUTH_KEY=$TS_AUTH_KEY
-SYNC_CF_QUICK=$([ "$CF_QUICK" = "1" ] && echo true || echo false)
-SYNC_CF_TOKEN=$CF_TOKEN
-EOF
+    write_env_file "$ENV_FILE" "true" "holo-termux"
     chmod 600 "$ENV_FILE"
 
     cat <<EOF >"$HOME/holo-sync/start.sh"
@@ -593,20 +601,7 @@ elif [ "$OS_KIND" = "macos" ]; then
     APP_DIR="$HOME/Library/Application Support/holo-sync"
     mkdir -p "$APP_DIR" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
     ENV_FILE="$APP_DIR/holo-sync.env"
-    cat <<EOF >"$ENV_FILE"
-SYNC_BIND=$BIND_ADDR
-SYNC_DB=$DB_PATH
-SYNC_LOW_RAM=false
-SYNC_ALLOW_NEW_VAULTS=true
-SYNC_MAX_VAULTS=$MAX_VAULTS
-SYNC_ACCESS_KEY=$ACCESS_KEY
-SYNC_TS_ENABLED=$([ "$TS_ENABLED" = "1" ] && echo true || echo false)
-SYNC_TS_HOSTNAME=${TS_HOSTNAME:-holo-mac}
-SYNC_TS_PORT=$PORT
-SYNC_TS_AUTH_KEY=$TS_AUTH_KEY
-SYNC_CF_QUICK=$([ "$CF_QUICK" = "1" ] && echo true || echo false)
-SYNC_CF_TOKEN=$CF_TOKEN
-EOF
+    write_env_file "$ENV_FILE" "false" "holo-mac"
     chmod 600 "$ENV_FILE"
 
     RUN_WRAPPER="$APP_DIR/run.sh"
@@ -642,20 +637,7 @@ else
     if [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; then
         $SUDO mkdir -p /etc/holo-sync
         ENV_TMP="$TMP_DIR/holo-sync.env"
-        cat <<EOF >"$ENV_TMP"
-SYNC_BIND=$BIND_ADDR
-SYNC_DB=$DB_PATH
-SYNC_LOW_RAM=false
-SYNC_ALLOW_NEW_VAULTS=true
-SYNC_MAX_VAULTS=$MAX_VAULTS
-SYNC_ACCESS_KEY=$ACCESS_KEY
-SYNC_TS_ENABLED=$([ "$TS_ENABLED" = "1" ] && echo true || echo false)
-SYNC_TS_HOSTNAME=${TS_HOSTNAME:-holo-linux}
-SYNC_TS_PORT=$PORT
-SYNC_TS_AUTH_KEY=$TS_AUTH_KEY
-SYNC_CF_QUICK=$([ "$CF_QUICK" = "1" ] && echo true || echo false)
-SYNC_CF_TOKEN=$CF_TOKEN
-EOF
+        write_env_file "$ENV_TMP" "false" "holo-linux"
         $SUDO mv "$ENV_TMP" /etc/holo-sync/holo-sync.env
         $SUDO chmod 600 /etc/holo-sync/holo-sync.env
         if has_cmd systemctl && [ -d /run/systemd/system ]; then
@@ -687,20 +669,7 @@ EOF
         DATA_DIR="$HOME/.local/share/holo-sync"
         mkdir -p "$CONF_DIR" "$DATA_DIR" "$HOME/.config/systemd/user"
         ENV_FILE="$CONF_DIR/holo-sync.env"
-        cat <<EOF >"$ENV_FILE"
-SYNC_BIND=$BIND_ADDR
-SYNC_DB=$DB_PATH
-SYNC_LOW_RAM=false
-SYNC_ALLOW_NEW_VAULTS=true
-SYNC_MAX_VAULTS=$MAX_VAULTS
-SYNC_ACCESS_KEY=$ACCESS_KEY
-SYNC_TS_ENABLED=$([ "$TS_ENABLED" = "1" ] && echo true || echo false)
-SYNC_TS_HOSTNAME=${TS_HOSTNAME:-holo-linux}
-SYNC_TS_PORT=$PORT
-SYNC_TS_AUTH_KEY=$TS_AUTH_KEY
-SYNC_CF_QUICK=$([ "$CF_QUICK" = "1" ] && echo true || echo false)
-SYNC_CF_TOKEN=$CF_TOKEN
-EOF
+        write_env_file "$ENV_FILE" "false" "holo-linux"
         chmod 600 "$ENV_FILE"
         if has_cmd systemctl && systemctl --user status >/dev/null 2>&1; then
             cat <<EOF >"$HOME/.config/systemd/user/holo-sync.service"
