@@ -1,0 +1,181 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build variants
+        working-directory: server
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          mkdir -p ../dist
+          cargo build --release --target x86_64-unknown-linux-musl
+          cp target/x86_64-unknown-linux-musl/release/holo-sync-server ../dist/holo-sync-server-linux-x86_64-lan
+          cargo build --release --target x86_64-unknown-linux-musl --features tailscale-mesh
+          cp target/x86_64-unknown-linux-musl/release/holo-sync-server ../dist/holo-sync-server-linux-x86_64-tailscale
+          cargo build --release --target x86_64-unknown-linux-musl --features cloudflare-tunnel
+          cp target/x86_64-unknown-linux-musl/release/holo-sync-server ../dist/holo-sync-server-linux-x86_64-cloudflare
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist/holo-sync-server-*
+
+  build-linux-aarch64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build variants
+        working-directory: server
+        env:
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: |
+          mkdir -p ../dist
+          cargo build --release --target aarch64-unknown-linux-musl
+          cp target/aarch64-unknown-linux-musl/release/holo-sync-server ../dist/holo-sync-server-linux-aarch64-lan
+          cargo build --release --target aarch64-unknown-linux-musl --features tailscale-mesh
+          cp target/aarch64-unknown-linux-musl/release/holo-sync-server ../dist/holo-sync-server-linux-aarch64-tailscale
+          cargo build --release --target aarch64-unknown-linux-musl --features cloudflare-tunnel
+          cp target/aarch64-unknown-linux-musl/release/holo-sync-server ../dist/holo-sync-server-linux-aarch64-cloudflare
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-aarch64
+          path: dist/holo-sync-server-*
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build macOS arm64 & x86_64 variants
+        working-directory: server
+        run: |
+          mkdir -p ../dist
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            p="macos-arm64"
+            [ "$t" = "x86_64-apple-darwin" ] && p="macos-x86_64"
+            cargo build --release --target "$t"
+            cp "target/$t/release/holo-sync-server" "../dist/holo-sync-server-$p-lan"
+            cargo build --release --target "$t" --features tailscale-mesh
+            cp "target/$t/release/holo-sync-server" "../dist/holo-sync-server-$p-tailscale"
+            cargo build --release --target "$t" --features cloudflare-tunnel
+            cp "target/$t/release/holo-sync-server" "../dist/holo-sync-server-$p-cloudflare"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/holo-sync-server-*
+
+  build-android-arm64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Build Android ARM64 variants
+        working-directory: server
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME}}"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$TC/aarch64-linux-android26-clang"
+          export AR_aarch64_linux_android="$TC/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          mkdir -p ../dist
+          cargo build --release --target aarch64-linux-android
+          cp target/aarch64-linux-android/release/holo-sync-server ../dist/holo-sync-server-android-arm64-lan
+          cargo build --release --target aarch64-linux-android --features tailscale-mesh
+          cp target/aarch64-linux-android/release/holo-sync-server ../dist/holo-sync-server-android-arm64-tailscale
+          cargo build --release --target aarch64-linux-android --features cloudflare-tunnel
+          cp target/aarch64-linux-android/release/holo-sync-server ../dist/holo-sync-server-android-arm64-cloudflare
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64
+          path: dist/holo-sync-server-*
+
+  build-openwrt-mipsel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Download OpenWrt 24.10 ramips/mt7621 SDK
+        run: |
+          sudo apt-get update && sudo apt-get install -y zstd
+          URL="https://downloads.openwrt.org/releases/24.10.0/targets/ramips/mt7621/openwrt-sdk-24.10.0-ramips-mt7621_gcc-13.3.0_musl.Linux-x86_64.tar.zst"
+          curl -fsSL "$URL" -o /tmp/sdk.tar.zst
+          mkdir -p /tmp/openwrt-sdk
+          tar --zstd -xf /tmp/sdk.tar.zst --strip-components=1 -C /tmp/openwrt-sdk
+      - name: Build OpenWrt mipsel_24kc variants
+        working-directory: server
+        run: |
+          SDK=/tmp/openwrt-sdk
+          TC=$(echo "$SDK"/staging_dir/toolchain-mipsel_24kc_gcc-*_musl)
+          export STAGING_DIR="$SDK/staging_dir"
+          export PATH="$TC/bin:$PATH"
+          export CC_mipsel_unknown_linux_musl="$TC/bin/mipsel-openwrt-linux-musl-gcc"
+          export AR_mipsel_unknown_linux_musl="$TC/bin/mipsel-openwrt-linux-musl-gcc-ar"
+          export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER="$TC/bin/mipsel-openwrt-linux-musl-gcc"
+          export CFLAGS_mipsel_unknown_linux_musl="-Os -mips32r2 -mtune=24kc -msoft-float"
+          export RUSTFLAGS="-C target-feature=-crt-static -C panic=abort"
+          mkdir -p ../dist
+          cargo build --release -Z build-std=core,alloc,std,panic_abort --target mipsel-unknown-linux-musl
+          cp target/mipsel-unknown-linux-musl/release/holo-sync-server ../dist/holo-sync-server-openwrt-mipsel_24kc-lan
+          cargo build --release --features tailscale-mesh -Z build-std=core,alloc,std,panic_abort --target mipsel-unknown-linux-musl
+          cp target/mipsel-unknown-linux-musl/release/holo-sync-server ../dist/holo-sync-server-openwrt-mipsel_24kc-tailscale
+          cargo build --release --features cloudflare-tunnel -Z build-std=core,alloc,std,panic_abort --target mipsel-unknown-linux-musl
+          cp target/mipsel-unknown-linux-musl/release/holo-sync-server ../dist/holo-sync-server-openwrt-mipsel_24kc-cloudflare
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-mipsel_24kc
+          path: dist/holo-sync-server-*
+
+  publish:
+    needs: [build-linux-x86_64, build-linux-aarch64, build-macos, build-android-arm64, build-openwrt-mipsel]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum holo-sync-server-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" dist/* --title "holo-sync $TAG" --generate-notes --repo "${{ github.repository }}"
+          fi

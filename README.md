@@ -8,7 +8,35 @@ Syncs your **library, reading/watching progress, history, categories, extension 
 - **Zero-knowledge E2EE:** Every delta and snapshot is compressed and encrypted (`XChaCha20-Poly1305` + `Argon2id`) on the client before upload. The server only ever stores opaque base64 ciphertext.
 - **Two identical backends sharing one HTTP v1 protocol:**
   1. **Cloudflare Free Tier (`worker/`)**: Cloudflare Worker + D1 SQLite (5M reads / 100k writes per day free).
-  2. **Home Self-Hosted (`server/`)**: Single lightweight Rust binary (`tiny_http` + bundled SQLite) or Docker container.
+  2. **Home Self-Hosted (`server/`)**: Single lightweight Rust binary (`tiny_http` + bundled SQLite) or Docker container, with optional embedded Tailscale or Cloudflare Tunnel.
+
+---
+
+## Quick Interactive Install (OpenWrt, Termux, Linux, macOS)
+
+Run one command on the device where you want to host `holo-sync`. It detects your OS/architecture, lets you pick **LAN-only (`1.9M`)**, **Private Tailscale (`3.9M`)**, or **Cloudflare Tunnel (`3.8M`)**, configures the background service, and prints your exact first-time setup URL & keys:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/holo-collab/holo-sync/main/install.sh | sh
+```
+
+*(On OpenWrt routers without `curl`, use BusyBox `wget` instead:)*
+
+```sh
+wget -qO- https://raw.githubusercontent.com/holo-collab/holo-sync/main/install.sh | sh
+```
+
+To remove the installed binary and service later (keeping your database file safe):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/holo-collab/holo-sync/main/install.sh | sh -s -- --uninstall
+```
+
+### First-Time Setup in Holo Manga
+Once the installer finishes, open **Holo Manga -> More -> Sync** on your devices:
+1. **Server URL:** Paste the URL printed by the installer (`http://192.168.1.1:8787`, `http://100.x.y.z:8787`, or `https://...`).
+2. **Access Key (if enabled):** Paste the Access Key printed by the installer (stops strangers from creating vaults on your server).
+3. **Sync Passphrase (`>= 12` chars):** Create your own passphrase on your **first device**. Your passphrase derives **both** your vault identifier and your E2EE encryption key — enter the **exact same passphrase** on your other phones/desktops to share or restore the same library & history.
 
 ---
 
