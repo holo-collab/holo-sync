@@ -252,6 +252,10 @@ uninstall_holo_sync() {
                 rm -f /etc/systemd/system/holo-sync.service /usr/local/bin/holo-sync-server /etc/holo-sync/holo-sync.env
                 systemctl daemon-reload 2>/dev/null || true
             else
+                if [ -f "$HOME/.local/share/holo-sync/holo-sync.pid" ]; then
+                    kill "$(cat "$HOME/.local/share/holo-sync/holo-sync.pid")" 2>/dev/null || true
+                    rm -f "$HOME/.local/share/holo-sync/holo-sync.pid"
+                fi
                 systemctl --user disable --now holo-sync 2>/dev/null || true
                 rm -f "$HOME/.config/systemd/user/holo-sync.service" "$HOME/.local/bin/holo-sync-server" "$HOME/.config/holo-sync/holo-sync.env"
                 systemctl --user daemon-reload 2>/dev/null || true
@@ -714,8 +718,13 @@ RestartSec=3
 [Install]
 WantedBy=default.target
 EOF
-            systemctl --user daemon-reload
-            systemctl --user enable --now holo-sync
+            if systemctl --user daemon-reload 2>/dev/null && systemctl --user enable --now holo-sync 2>/dev/null; then
+                :
+            else
+                : >"$DATA_DIR/holo-sync.log"
+                nohup sh -c 'set -a; . "'"$ENV_FILE"'"; set +a; exec "'"$BIN_PATH"'"' >>"$DATA_DIR/holo-sync.log" 2>&1 &
+                echo $! >"$DATA_DIR/holo-sync.pid"
+            fi
         else
             : >"$DATA_DIR/holo-sync.log"
             nohup sh -c 'set -a; . "'"$ENV_FILE"'"; set +a; exec "'"$BIN_PATH"'"' >>"$DATA_DIR/holo-sync.log" 2>&1 &
