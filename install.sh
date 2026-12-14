@@ -21,12 +21,25 @@ has_cmd() { command -v "$1" >/dev/null 2>&1; }
 fetch_to_file() {
     url="$1"
     out="$2"
+    accept="${3:-}"
     if has_cmd curl; then
-        curl -fsSL "$url" -o "$out"
+        if [ -n "$accept" ]; then
+            curl -fsSL --connect-timeout 10 -H "Accept: $accept" "$url" -o "$out"
+        else
+            curl -fsSL --connect-timeout 10 "$url" -o "$out"
+        fi
     elif has_cmd wget; then
-        wget -qO "$out" "$url"
+        if [ -n "$accept" ]; then
+            wget -qO "$out" -T 12 --header="Accept: $accept" "$url"
+        else
+            wget -qO "$out" -T 12 "$url"
+        fi
     elif has_cmd uclient-fetch; then
-        uclient-fetch -qO "$out" "$url"
+        if [ -n "$accept" ]; then
+            uclient-fetch -qO "$out" -T 12 --header="Accept: $accept" "$url"
+        else
+            uclient-fetch -qO "$out" -T 12 "$url"
+        fi
     else
         die "Need curl, wget, or uclient-fetch to download files."
     fi
@@ -35,14 +48,39 @@ fetch_to_file() {
 fetch_stdout() {
     url="$1"
     if has_cmd curl; then
-        curl -fsSL "$url"
+        curl -fsSL --connect-timeout 10 "$url"
     elif has_cmd wget; then
-        wget -qO- "$url"
+        wget -qO- -T 12 "$url"
     elif has_cmd uclient-fetch; then
-        uclient-fetch -qO- "$url"
+        uclient-fetch -qO- -T 12 "$url"
     else
         return 1
     fi
+}
+
+RELEASE_JSON_CACHE=""
+download_release_asset() {
+    _name="$1"
+    _dest="$2"
+    if fetch_to_file "$BASE_URL/$_name" "$_dest" 2>/dev/null; then
+        return 0
+    fi
+    [ -z "${HOLO_SYNC_BASE_URL:-}" ] || return 1
+    if [ -z "$RELEASE_JSON_CACHE" ]; then
+        if [ "$VERSION" = "latest" ]; then
+            _api="https://api.github.com/repos/$REPO/releases/latest"
+        else
+            _api="https://api.github.com/repos/$REPO/releases/tags/$VERSION"
+        fi
+        RELEASE_JSON_CACHE=$(fetch_stdout "$_api" 2>/dev/null || true)
+    fi
+    [ -n "$RELEASE_JSON_CACHE" ] || return 1
+    _asset_api=$(printf '%s' "$RELEASE_JSON_CACHE" | tr ',{}' '\n\n\n' | awk -F'"' -v n="$_name" '
+        /\/releases\/assets\// { u = $4 }
+        $2 == "name" && $4 == n { print u; exit }
+    ')
+    [ -n "$_asset_api" ] || return 1
+    fetch_to_file "$_asset_api" "$_dest" "application/octet-stream"
 }
 
 calc_sha256() {
@@ -430,12 +468,12 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 say ""
 say "Downloading $ASSET_NAME ..."
 BIN_TMP="$TMP_DIR/$ASSET_NAME"
-if ! fetch_to_file "$BASE_URL/$ASSET_NAME" "$BIN_TMP"; then
-    die "Failed to download $BASE_URL/$ASSET_NAME"
+if ! download_release_asset "$ASSET_NAME" "$BIN_TMP"; then
+    die "Failed to download $ASSET_NAME from $BASE_URL"
 fi
 
 SUMS_TMP="$TMP_DIR/SHA256SUMS"
-if fetch_to_file "$BASE_URL/SHA256SUMS" "$SUMS_TMP" 2>/dev/null; then
+if download_release_asset "SHA256SUMS" "$SUMS_TMP" 2>/dev/null; then
     EXPECTED_SHA=$(awk -v f="$ASSET_NAME" '$2 == f || $2 == ("dist/" f) || $2 == ("./" f) {print $1; exit}' "$SUMS_TMP")
     if [ -n "$EXPECTED_SHA" ]; then
         ACTUAL_SHA=$(calc_sha256 "$BIN_TMP" || true)
