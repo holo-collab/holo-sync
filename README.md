@@ -57,6 +57,15 @@ Expose securely outside your LAN with **Tailscale**, a reverse proxy (Caddy/Ngin
 
 ---
 
+## Security & Quota Hardening
+- **Minimum 12-character passphrase:** Holo Manga requires >= 12 characters for your Sync Passphrase (Argon2id + XChaCha20-Poly1305).
+- **Rate limiting & size limits:** Both servers reject >8 MiB bodies cleanly (`413`) before allocating unbounded RAM and lock out IPs after 10 consecutive failed auth attempts in 60s (`429`).
+- **Lock vault creation (recommended for personal servers):** After your first device seeds its vault, set:
+  - `SYNC_ALLOW_NEW_VAULTS=false` (or `SYNC_MAX_VAULTS=1` / `SYNC_ALLOWED_VAULTS=<hex_id>`)
+  This prevents anyone who learns your URL + `SYNC_ACCESS_KEY` from creating spam vaults or burning your Cloudflare D1 free quota.
+
+---
+
 ## API Overview (`v1`)
 - `GET /v1/health` -> `{ "ok": true, "server": "holo-sync", "version": 1 }`
 - `GET /v1/sync?since=<seq>&device=<id>`

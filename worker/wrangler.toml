@@ -11,5 +11,11 @@ binding = "DB"
 database_name = "holo-sync"
 database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 
-# Optional: restrict your worker so only people with your access key can create/use vaults:
+# Optional: restrict your worker so only people with your access key can reach it:
 #   npx wrangler secret put SYNC_ACCESS_KEY
+#
+# Optional: after setting up your own vault, lock new vault creation so an attacker who learns
+# your URL + access key cannot create spam vaults or exhaust D1 quota:
+# [vars]
+# SYNC_ALLOW_NEW_VAULTS = "false"
+# SYNC_MAX_VAULTS = "2"

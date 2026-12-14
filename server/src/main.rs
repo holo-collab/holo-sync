@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,14 +10,34 @@ use sha2::{Digest, Sha256};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 const SCHEMA_SQL: &str = include_str!("../../schema.sql");
-const MAX_SNAPSHOT_CHARS: usize = 16_000_000;
-const MAX_DELTA_CHARS: usize = 1_000_000;
-const MAX_DELTAS_PER_BATCH: usize = 500;
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SNAPSHOT_CHARS: usize = 4_000_000;
+const MAX_DELTA_CHARS: usize = 512_000;
+const MAX_DELTAS_PER_BATCH: usize = 200;
+const AUTH_FAIL_WINDOW_MS: i64 = 60_000;
+const AUTH_FAIL_LIMIT: u32 = 10;
 
 #[derive(Clone)]
 pub struct AppState {
     db: Arc<Mutex<Connection>>,
     access_key: Option<String>,
+    allow_new_vaults: bool,
+    max_vaults: usize,
+    allowed_vaults: Option<HashSet<String>>,
+    auth_failures: Arc<Mutex<HashMap<String, (u32, i64)>>>,
+}
+
+impl AppState {
+    pub fn new(conn: Connection, access_key: Option<String>) -> Self {
+        Self {
+            db: Arc::new(Mutex::new(conn)),
+            access_key,
+            allow_new_vaults: true,
+            max_vaults: 0,
+            allowed_vaults: None,
+            auth_failures: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -212,10 +234,50 @@ fn query_param(url: &str, key: &str) -> Option<String> {
     None
 }
 
-fn authorize(req: &Request, state: &AppState) -> Result<(String, String), Response<std::io::Cursor<Vec<u8>>>> {
+fn client_ip(req: &Request) -> String {
+    header_value(req, "cf-connecting-ip")
+        .or_else(|| header_value(req, "x-forwarded-for").and_then(|s| s.split(',').next().map(str::trim).map(str::to_string)))
+        .or_else(|| req.remote_addr().map(|a| a.ip().to_string()))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn is_rate_limited(state: &AppState, ip: &str, now: i64) -> bool {
+    let mut map = state.auth_failures.lock().unwrap();
+    if let Some(&(count, window_start)) = map.get(ip) {
+        if now - window_start > AUTH_FAIL_WINDOW_MS {
+            map.remove(ip);
+            return false;
+        }
+        return count >= AUTH_FAIL_LIMIT;
+    }
+    false
+}
+
+fn record_auth_failure(state: &AppState, ip: &str, now: i64) {
+    let mut map = state.auth_failures.lock().unwrap();
+    if map.len() > 4096 {
+        map.retain(|_, (_, start)| now - *start <= AUTH_FAIL_WINDOW_MS);
+    }
+    let entry = map.entry(ip.to_string()).or_insert((0, now));
+    if now - entry.1 > AUTH_FAIL_WINDOW_MS {
+        *entry = (1, now);
+    } else {
+        entry.0 = entry.0.saturating_add(1);
+    }
+}
+
+fn clear_auth_failures(state: &AppState, ip: &str) {
+    state.auth_failures.lock().unwrap().remove(ip);
+}
+
+fn authorize(req: &Request, state: &AppState, ip: &str, now: i64) -> Result<(String, String), Response<std::io::Cursor<Vec<u8>>>> {
+    if is_rate_limited(state, ip, now) {
+        return Err(err_response(429, "Too many failed auth attempts; try again later"));
+    }
     if let Some(required) = state.access_key.as_deref().filter(|k| !k.is_empty()) {
         let provided = header_value(req, "x-holo-access").unwrap_or_default();
         if !timing_safe_eq(&provided, required) {
+            record_auth_failure(state, ip, now);
             return Err(err_response(403, "Invalid server access key"));
         }
     }
@@ -229,6 +291,7 @@ fn authorize(req: &Request, state: &AppState) -> Result<(String, String), Respon
     let auth = header_value(req, "authorization").unwrap_or_default();
     let token = auth.strip_prefix("Bearer ").map(str::trim).unwrap_or("");
     if token.len() < 16 {
+        record_auth_failure(state, ip, now);
         return Err(err_response(401, "Missing Bearer token"));
     }
     Ok((vault_id, sha256_hex(token)))
@@ -252,7 +315,9 @@ pub fn handle_request(mut req: Request, state: &AppState) {
         return;
     }
 
-    let (vault_id, auth_hash) = match authorize(&req, state) {
+    let now = now_ms();
+    let ip = client_ip(&req);
+    let (vault_id, auth_hash) = match authorize(&req, state, &ip, now) {
         Ok(ok) => ok,
         Err(resp) => {
             let _ = req.respond(resp);
@@ -283,9 +348,11 @@ pub fn handle_request(mut req: Request, state: &AppState) {
             return;
         };
         if !timing_safe_eq(&stored_hash, &auth_hash) {
+            record_auth_failure(state, &ip, now);
             let _ = req.respond(err_response(401, "Wrong sync passphrase for this vault"));
             return;
         }
+        clear_auth_failures(state, &ip);
         match load_snapshot_and_deltas(&conn, &vault_id, since, device.as_deref()) {
             Ok((snapshot, deltas)) => {
                 let _ = req.respond(json_response(200, &SyncGetResponse { head_seq, snapshot, deltas }));
@@ -302,12 +369,28 @@ pub fn handle_request(mut req: Request, state: &AppState) {
         return;
     }
 
-    let mut body_str = String::new();
-    if req.as_reader().read_to_string(&mut body_str).is_err() {
+    if let Some(len) = req.body_length() {
+        if len > MAX_BODY_BYTES {
+            let _ = req.respond(err_response(413, "Request body exceeds limit"));
+            return;
+        }
+    }
+
+    let mut body_bytes = Vec::new();
+    if req
+        .as_reader()
+        .take((MAX_BODY_BYTES + 1) as u64)
+        .read_to_end(&mut body_bytes)
+        .is_err()
+    {
         let _ = req.respond(err_response(400, "Unreadable request body"));
         return;
     }
-    let body: SyncPostRequest = match serde_json::from_str(&body_str) {
+    if body_bytes.len() > MAX_BODY_BYTES {
+        let _ = req.respond(err_response(413, "Request body exceeds limit"));
+        return;
+    }
+    let body: SyncPostRequest = match serde_json::from_slice(&body_bytes) {
         Ok(b) => b,
         Err(_) => {
             let _ = req.respond(err_response(400, "Invalid JSON body"));
@@ -347,25 +430,60 @@ pub fn handle_request(mut req: Request, state: &AppState) {
         }
     };
 
-    let _ = tx.execute(
-        "INSERT OR IGNORE INTO vaults (vault_id, auth_hash, head_seq, created_ms, updated_ms) VALUES (?1, ?2, 0, ?3, ?3)",
-        params![vault_id, auth_hash, now],
-    );
-    let vault: Option<(String, i64)> = tx
+    let existing_vault: Option<(String, i64)> = tx
         .query_row(
             "SELECT auth_hash, head_seq FROM vaults WHERE vault_id = ?1",
             params![vault_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .ok();
-    let Some((stored_hash, mut head_seq)) = vault else {
-        let _ = req.respond(err_response(500, "Vault lookup error"));
-        return;
+        .optional()
+        .unwrap_or(None);
+
+    let (stored_hash, mut head_seq) = match existing_vault {
+        Some(v) => v,
+        None => {
+            if let Some(allowed) = &state.allowed_vaults {
+                if !allowed.contains(&vault_id) {
+                    let _ = req.respond(err_response(403, "Vault not allowed on this server"));
+                    return;
+                }
+            }
+            if !state.allow_new_vaults {
+                let _ = req.respond(err_response(403, "New vault creation is disabled on this server"));
+                return;
+            }
+            if state.max_vaults > 0 {
+                let n: i64 = tx
+                    .query_row("SELECT COUNT(*) FROM vaults", [], |r| r.get(0))
+                    .unwrap_or(0);
+                if n as usize >= state.max_vaults {
+                    let _ = req.respond(err_response(403, "Maximum vault limit reached on this server"));
+                    return;
+                }
+            }
+            let _ = tx.execute(
+                "INSERT OR IGNORE INTO vaults (vault_id, auth_hash, head_seq, created_ms, updated_ms) VALUES (?1, ?2, 0, ?3, ?3)",
+                params![vault_id, auth_hash, now],
+            );
+            match tx.query_row(
+                "SELECT auth_hash, head_seq FROM vaults WHERE vault_id = ?1",
+                params![vault_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ) {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = req.respond(err_response(500, "Vault lookup error"));
+                    return;
+                }
+            }
+        }
     };
     if !timing_safe_eq(&stored_hash, &auth_hash) {
+        record_auth_failure(state, &ip, now);
         let _ = req.respond(err_response(401, "Wrong sync passphrase for this vault"));
         return;
     }
+    clear_auth_failures(state, &ip);
 
     let mut acked = 0usize;
     let mut wrote = false;
@@ -460,9 +578,33 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("./data/holo-sync.db"));
     let access_key = std::env::var("SYNC_ACCESS_KEY").ok().filter(|s| !s.is_empty());
+    let allow_new_vaults = !matches!(
+        std::env::var("SYNC_ALLOW_NEW_VAULTS")
+            .unwrap_or_else(|_| "true".into())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "no" | "off"
+    );
+    let max_vaults = std::env::var("SYNC_MAX_VAULTS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let allowed_vaults = std::env::var("SYNC_ALLOWED_VAULTS")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .map(|v| v.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty())
+                .collect::<HashSet<String>>()
+        })
+        .filter(|set| !set.is_empty());
 
     let conn = open_db(&db_path).expect("failed to open sync sqlite db");
-    let state = AppState { db: Arc::new(Mutex::new(conn)), access_key };
+    let mut state = AppState::new(conn, access_key);
+    state.allow_new_vaults = allow_new_vaults;
+    state.max_vaults = max_vaults;
+    state.allowed_vaults = allowed_vaults;
     if let Err(e) = serve_state(&bind, state) {
         eprintln!("holo-sync error: {e}");
         std::process::exit(1);
@@ -478,7 +620,7 @@ mod tests {
         let server = Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_ip().unwrap();
         let conn = open_db_in_memory().unwrap();
-        let state = AppState { db: Arc::new(Mutex::new(conn)), access_key: None };
+        let state = AppState::new(conn, None);
         std::thread::spawn(move || {
             for req in server.incoming_requests() {
                 let st = state.clone();
@@ -525,6 +667,136 @@ mod tests {
         // 4. Wrong token fails with 401
         let bad = tiny_http_get(&format!("http://{addr}/v1/sync?since=0"), &vault, "Bearer wrong-token-00000000");
         assert_eq!(bad.0, 401);
+    }
+
+    #[test]
+    fn attacker_with_access_key_cannot_read_corrupt_oom_or_flood_vaults() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let conn = open_db_in_memory().unwrap();
+        let mut state = AppState::new(conn, Some("shared-api-key".into()));
+        state.max_vaults = 1;
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                let st = state.clone();
+                std::thread::spawn(move || handle_request(req, &st));
+            }
+        });
+
+        let api_headers = [("X-Holo-Access", "shared-api-key")];
+        let victim_vault = "c".repeat(32);
+        let victim_auth = "Bearer victim-secret-token-0123456";
+        let attacker_auth = "Bearer attacker-secret-token-987654";
+
+        // Victim seeds snapshot + delta
+        let r1 = tiny_http_req(
+            "POST",
+            &format!("http://{addr}/v1/sync"),
+            &victim_vault,
+            victim_auth,
+            &api_headers,
+            Some(r#"{"device_id":"phone","since":0,"deltas":[{"client_id":"v1","created_ms":1,"cipher_b64":"SECRET_DELTA"}],"snapshot":{"created_ms":1,"cipher_b64":"SECRET_SNAP"}}"#),
+        );
+        assert_eq!(r1.0, 200);
+
+        // Attacker WITH valid API key cannot read or overwrite victim's vault
+        let steal = tiny_http_req("GET", &format!("http://{addr}/v1/sync?since=0"), &victim_vault, attacker_auth, &api_headers, None);
+        assert_eq!(steal.0, 401);
+        assert!(!steal.1.contains("SECRET_"));
+
+        let corrupt = tiny_http_req(
+            "POST",
+            &format!("http://{addr}/v1/sync"),
+            &victim_vault,
+            attacker_auth,
+            &api_headers,
+            Some(r#"{"device_id":"evil","since":0,"deltas":[],"snapshot":{"created_ms":2,"cipher_b64":"WIPED"}}"#),
+        );
+        assert_eq!(corrupt.0, 401);
+
+        // Verify victim data is untouched
+        let check = tiny_http_req("GET", &format!("http://{addr}/v1/sync?since=0"), &victim_vault, victim_auth, &api_headers, None);
+        assert_eq!(check.0, 200);
+        let jr: SyncGetResponse = serde_json::from_str(&check.1).unwrap();
+        assert_eq!(jr.snapshot.unwrap().cipher_b64, "SECRET_SNAP");
+
+        // Attacker WITH valid API key cannot create a spam vault past max_vaults
+        let junk_vault = "d".repeat(32);
+        let spam = tiny_http_req(
+            "POST",
+            &format!("http://{addr}/v1/sync"),
+            &junk_vault,
+            attacker_auth,
+            &api_headers,
+            Some(r#"{"device_id":"bot","since":0,"deltas":[],"snapshot":{"created_ms":2,"cipher_b64":"SPAM"}}"#),
+        );
+        assert_eq!(spam.0, 403);
+
+        // Attacker WITH valid API key sending > MAX_BODY_BYTES gets 413 cleanly without OOM
+        let huge = "X".repeat(MAX_BODY_BYTES + 1024);
+        let oom = tiny_http_req(
+            "POST",
+            &format!("http://{addr}/v1/sync"),
+            &victim_vault,
+            victim_auth,
+            &api_headers,
+            Some(&huge),
+        );
+        assert_eq!(oom.0, 413);
+
+        // Brute-forcing auth failures triggers 429 rate limiting
+        let mut hit_429 = false;
+        for i in 0..12 {
+            let attempt = tiny_http_req(
+                "GET",
+                &format!("http://{addr}/v1/sync?since=0"),
+                &victim_vault,
+                &format!("Bearer brute-guess-{i}-0000000000"),
+                &api_headers,
+                None,
+            );
+            if attempt.0 == 429 {
+                hit_429 = true;
+                break;
+            }
+        }
+        assert!(hit_429, "repeated wrong Bearer tokens must trigger 429 rate limiting");
+    }
+
+    fn tiny_http_req(
+        method: &str,
+        url: &str,
+        vault: &str,
+        auth: &str,
+        extra: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let rest = url.strip_prefix("http://").unwrap();
+        let (host, path) = rest.split_once('/').unwrap();
+        let mut s = std::net::TcpStream::connect(host).unwrap();
+        use std::io::{Read, Write};
+        let mut extra_hdrs = String::new();
+        for (k, v) in extra {
+            extra_hdrs.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if let Some(b) = body {
+            write!(
+                s,
+                "{method} /{path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Holo-Vault: {vault}\r\nAuthorization: {auth}\r\n{extra_hdrs}Connection: close\r\n\r\n",
+                b.len()
+            )
+            .unwrap();
+            let _ = s.write_all(b.as_bytes());
+        } else {
+            write!(
+                s,
+                "{method} /{path} HTTP/1.1\r\nHost: {host}\r\nX-Holo-Vault: {vault}\r\nAuthorization: {auth}\r\n{extra_hdrs}Connection: close\r\n\r\n"
+            )
+            .unwrap();
+        }
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        parse_http_reply(&raw)
     }
 
     fn tiny_http_get(url: &str, vault: &str, auth: &str) -> (u16, String) {

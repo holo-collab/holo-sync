@@ -5,9 +5,14 @@
  * snapshot and delta is opaque base64 ciphertext encrypted client-side.
  */
 
-const MAX_SNAPSHOT_CHARS = 1_800_000;
+const MAX_BODY_BYTES = 8 * 1024 * 1024;
+const MAX_SNAPSHOT_CHARS = 4_000_000;
 const MAX_DELTA_CHARS = 512_000;
 const MAX_DELTAS_PER_BATCH = 200;
+const AUTH_FAIL_WINDOW_MS = 60_000;
+const AUTH_FAIL_LIMIT = 10;
+
+const authFailures = new Map();
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -45,11 +50,70 @@ function validVaultId(id) {
   return typeof id === "string" && /^[a-f0-9]{16,64}$/i.test(id);
 }
 
-async function authorize(request, env) {
+function clientIp(request) {
+  return (
+    request.headers.get("cf-connecting-ip") ||
+    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+    "unknown"
+  );
+}
+
+function isRateLimited(ip, nowMs) {
+  const rec = authFailures.get(ip);
+  if (!rec) return false;
+  if (nowMs - rec.windowStart > AUTH_FAIL_WINDOW_MS) {
+    authFailures.delete(ip);
+    return false;
+  }
+  return rec.count >= AUTH_FAIL_LIMIT;
+}
+
+function recordAuthFailure(ip, nowMs) {
+  if (authFailures.size > 4096) {
+    for (const [k, v] of authFailures.entries()) {
+      if (nowMs - v.windowStart > AUTH_FAIL_WINDOW_MS) {
+        authFailures.delete(k);
+      }
+    }
+  }
+  const rec = authFailures.get(ip);
+  if (!rec || nowMs - rec.windowStart > AUTH_FAIL_WINDOW_MS) {
+    authFailures.set(ip, { count: 1, windowStart: nowMs });
+  } else {
+    rec.count += 1;
+  }
+}
+
+function clearAuthFailures(ip) {
+  authFailures.delete(ip);
+}
+
+function newVaultPolicy(env) {
+  const allowRaw = String(env.SYNC_ALLOW_NEW_VAULTS ?? "true").trim().toLowerCase();
+  const allowNew = !["0", "false", "no", "off"].includes(allowRaw);
+  const maxRaw = Number.parseInt(String(env.SYNC_MAX_VAULTS ?? "0"), 10);
+  const maxVaults = Number.isFinite(maxRaw) && maxRaw > 0 ? maxRaw : 0;
+  const allowedRaw = String(env.SYNC_ALLOWED_VAULTS || "").trim();
+  const allowedSet = allowedRaw
+    ? new Set(
+        allowedRaw
+          .split(",")
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean)
+      )
+    : null;
+  return { allowNew, maxVaults, allowedSet };
+}
+
+async function authorize(request, env, ip, nowMs) {
+  if (isRateLimited(ip, nowMs)) {
+    return { error: err("Too many failed auth attempts; try again later", 429) };
+  }
   const requiredKey = env.SYNC_ACCESS_KEY;
   if (requiredKey) {
     const provided = request.headers.get("x-holo-access") || "";
     if (!timingSafeEqualStr(provided, requiredKey)) {
+      recordAuthFailure(ip, nowMs);
       return { error: err("Invalid server access key", 403) };
     }
   }
@@ -60,6 +124,7 @@ async function authorize(request, env) {
   const auth = request.headers.get("authorization") || "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
   if (token.length < 16) {
+    recordAuthFailure(ip, nowMs);
     return { error: err("Missing Bearer token", 401) };
   }
   const authHash = await sha256Hex(token);
@@ -121,7 +186,9 @@ export default {
       return err("Not found", 404);
     }
 
-    const auth = await authorize(request, env);
+    const nowMs = Date.now();
+    const ip = clientIp(request);
+    const auth = await authorize(request, env, ip, nowMs);
     if (auth.error) return auth.error;
     const { vaultId, authHash } = auth;
     const db = env.DB;
@@ -137,8 +204,10 @@ export default {
         return json({ head_seq: 0, snapshot: null, deltas: [] });
       }
       if (!timingSafeEqualStr(vault.auth_hash, authHash)) {
+        recordAuthFailure(ip, nowMs);
         return err("Wrong sync passphrase for this vault", 401);
       }
+      clearAuthFailures(ip);
       const { snapshot, deltas } = await loadSnapshotAndDeltas(db, vaultId, since, device);
       return json({
         head_seq: Number(vault.head_seq),
@@ -151,9 +220,24 @@ export default {
       return err("Method not allowed", 405);
     }
 
+    const contentLen = Number.parseInt(request.headers.get("content-length") || "0", 10);
+    if (Number.isFinite(contentLen) && contentLen > MAX_BODY_BYTES) {
+      return err("Request body exceeds limit", 413);
+    }
+
+    let bodyText;
+    try {
+      bodyText = await request.text();
+    } catch {
+      return err("Unreadable request body", 400);
+    }
+    if (bodyText.length > MAX_BODY_BYTES) {
+      return err("Request body exceeds limit", 413);
+    }
+
     let body;
     try {
-      body = await request.json();
+      body = JSON.parse(bodyText);
     } catch {
       return err("Invalid JSON body", 400);
     }
@@ -186,13 +270,25 @@ export default {
       }
     }
 
-    const nowMs = Date.now();
     let vault = await db
       .prepare("SELECT auth_hash, head_seq FROM vaults WHERE vault_id = ?1")
       .bind(vaultId)
       .first();
 
     if (!vault) {
+      const policy = newVaultPolicy(env);
+      if (policy.allowedSet && !policy.allowedSet.has(vaultId)) {
+        return err("Vault not allowed on this server", 403);
+      }
+      if (!policy.allowNew) {
+        return err("New vault creation is disabled on this server", 403);
+      }
+      if (policy.maxVaults > 0) {
+        const countRow = await db.prepare("SELECT COUNT(*) AS n FROM vaults").first();
+        if (Number(countRow?.n || 0) >= policy.maxVaults) {
+          return err("Maximum vault limit reached on this server", 403);
+        }
+      }
       await db
         .prepare("INSERT OR IGNORE INTO vaults (vault_id, auth_hash, head_seq, created_ms, updated_ms) VALUES (?1, ?2, 0, ?3, ?3)")
         .bind(vaultId, authHash, nowMs)
@@ -204,8 +300,10 @@ export default {
     }
 
     if (!vault || !timingSafeEqualStr(vault.auth_hash, authHash)) {
+      recordAuthFailure(ip, nowMs);
       return err("Wrong sync passphrase for this vault", 401);
     }
+    clearAuthFailures(ip);
 
     let headSeq = Number(vault.head_seq);
     let acked = 0;

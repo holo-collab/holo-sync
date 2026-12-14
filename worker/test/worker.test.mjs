@@ -10,6 +10,9 @@ function makeD1Mock() {
 
   function exec(sql, args, mode) {
     const q = sql.replace(/\s+/g, " ").trim();
+    if (q.startsWith("SELECT COUNT(*) AS n FROM vaults")) {
+      return { n: vaults.size };
+    }
     if (q.startsWith("SELECT auth_hash, head_seq FROM vaults WHERE vault_id")) {
       const v = vaults.get(args[0]) || null;
       return mode === "first" ? v : { results: v ? [v] : [] };
@@ -195,11 +198,137 @@ test("health, multi-device sync, idempotency, restore snapshot, and auth checks"
 
 test("optional SYNC_ACCESS_KEY gates worker access", async () => {
   const env = { DB: makeD1Mock(), SYNC_ACCESS_KEY: "my-gate-secret" };
-  const denied = await worker.fetch(new Request("https://sync.example/v1/sync?since=0", { headers: headers() }), env);
+  const denied = await worker.fetch(
+    new Request("https://sync.example/v1/sync?since=0", {
+      headers: headers(TOKEN, { "cf-connecting-ip": "198.51.100.10" }),
+    }),
+    env
+  );
   assert.equal(denied.status, 403);
   const ok = await worker.fetch(
-    new Request("https://sync.example/v1/sync?since=0", { headers: headers(TOKEN, { "x-holo-access": "my-gate-secret" }) }),
+    new Request("https://sync.example/v1/sync?since=0", {
+      headers: headers(TOKEN, {
+        "x-holo-access": "my-gate-secret",
+        "cf-connecting-ip": "198.51.100.10",
+      }),
+    }),
     env
   );
   assert.equal(ok.status, 200);
+});
+
+test("attacker with valid SYNC_ACCESS_KEY cannot steal, corrupt, flood vaults, or brute-force", async () => {
+  const env = {
+    DB: makeD1Mock(),
+    SYNC_ACCESS_KEY: "shared-gate-secret",
+    SYNC_MAX_VAULTS: "1",
+  };
+  const victimHeaders = (extra = {}) =>
+    headers(TOKEN, { "x-holo-access": "shared-gate-secret", "cf-connecting-ip": "203.0.113.1", ...extra });
+  const attackerHeaders = (vault = VAULT, tok = "attacker-token-0000000000", ip = "203.0.113.99") => ({
+    "content-type": "application/json",
+    "x-holo-access": "shared-gate-secret",
+    "x-holo-vault": vault,
+    authorization: `Bearer ${tok}`,
+    "cf-connecting-ip": ip,
+  });
+
+  // Victim writes initial encrypted snapshot
+  const seed = await worker.fetch(
+    new Request("https://sync.example/v1/sync", {
+      method: "POST",
+      headers: victimHeaders(),
+      body: JSON.stringify({
+        device_id: "victim-phone",
+        since: 0,
+        deltas: [{ client_id: "d1", created_ms: 1, cipher_b64: "CIPHER_SECRET" }],
+        snapshot: { created_ms: 1, cipher_b64: "SNAP_SECRET" },
+      }),
+    }),
+    env
+  );
+  assert.equal(seed.status, 200);
+
+  // Attacker WITH valid API key cannot steal or overwrite victim's vault
+  const steal = await worker.fetch(
+    new Request("https://sync.example/v1/sync?since=0", { headers: attackerHeaders() }),
+    env
+  );
+  assert.equal(steal.status, 401);
+  assert.equal((await steal.text()).includes("SECRET"), false);
+
+  const corrupt = await worker.fetch(
+    new Request("https://sync.example/v1/sync", {
+      method: "POST",
+      headers: attackerHeaders(),
+      body: JSON.stringify({
+        device_id: "evil",
+        since: 0,
+        deltas: [],
+        snapshot: { created_ms: 2, cipher_b64: "CORRUPTED" },
+      }),
+    }),
+    env
+  );
+  assert.equal(corrupt.status, 401);
+
+  // Victim vault remained intact
+  const check = await worker.fetch(
+    new Request("https://sync.example/v1/sync?since=0", { headers: victimHeaders() }),
+    env
+  );
+  assert.equal(check.status, 200);
+  const checkJson = await check.json();
+  assert.equal(checkJson.snapshot.cipher_b64, "SNAP_SECRET");
+
+  // Attacker WITH valid API key cannot create spam vaults past SYNC_MAX_VAULTS / SYNC_ALLOW_NEW_VAULTS
+  const spamVault = "b".repeat(32);
+  const spam = await worker.fetch(
+    new Request("https://sync.example/v1/sync", {
+      method: "POST",
+      headers: attackerHeaders(spamVault),
+      body: JSON.stringify({ device_id: "bot", since: 0, deltas: [], snapshot: { created_ms: 2, cipher_b64: "SPAM" } }),
+    }),
+    env
+  );
+  assert.equal(spam.status, 403);
+
+  // Explicit SYNC_ALLOW_NEW_VAULTS = "false" blocks unknown vaults too
+  const lockedEnv = { ...env, SYNC_MAX_VAULTS: "0", SYNC_ALLOW_NEW_VAULTS: "false" };
+  const locked = await worker.fetch(
+    new Request("https://sync.example/v1/sync", {
+      method: "POST",
+      headers: attackerHeaders(spamVault, "attacker-token-0000000000", "203.0.113.100"),
+      body: JSON.stringify({ device_id: "bot", since: 0, deltas: [] }),
+    }),
+    lockedEnv
+  );
+  assert.equal(locked.status, 403);
+
+  // Oversized body rejected cleanly with 413
+  const big = await worker.fetch(
+    new Request("https://sync.example/v1/sync", {
+      method: "POST",
+      headers: victimHeaders(),
+      body: "X".repeat(8 * 1024 * 1024 + 16),
+    }),
+    env
+  );
+  assert.equal(big.status, 413);
+
+  // Brute force from one IP hits 429 rate limit
+  let saw429 = false;
+  for (let i = 0; i < 12; i++) {
+    const r = await worker.fetch(
+      new Request("https://sync.example/v1/sync?since=0", {
+        headers: attackerHeaders(VAULT, `guess-${i}-00000000000000`, "203.0.113.200"),
+      }),
+      env
+    );
+    if (r.status === 429) {
+      saw429 = true;
+      break;
+    }
+  }
+  assert.equal(saw429, true);
 });
