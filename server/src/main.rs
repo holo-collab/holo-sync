@@ -10,12 +10,27 @@ use sha2::{Digest, Sha256};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 const SCHEMA_SQL: &str = include_str!("../../schema.sql");
-const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
-const MAX_SNAPSHOT_CHARS: usize = 4_000_000;
+const DEFAULT_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_MAX_SNAPSHOT_CHARS: usize = 4_000_000;
+const LOW_RAM_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const LOW_RAM_MAX_SNAPSHOT_CHARS: usize = 1_500_000;
 const MAX_DELTA_CHARS: usize = 512_000;
 const MAX_DELTAS_PER_BATCH: usize = 200;
 const AUTH_FAIL_WINDOW_MS: i64 = 60_000;
 const AUTH_FAIL_LIMIT: u32 = 10;
+
+#[derive(Clone, Copy)]
+pub struct DbTuning {
+    pub low_ram: bool,
+    pub cache_kib: i64,
+    pub journal_mode: &'static str,
+}
+
+impl Default for DbTuning {
+    fn default() -> Self {
+        Self { low_ram: false, cache_kib: 2048, journal_mode: "WAL" }
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -25,6 +40,9 @@ pub struct AppState {
     max_vaults: usize,
     allowed_vaults: Option<HashSet<String>>,
     auth_failures: Arc<Mutex<HashMap<String, (u32, i64)>>>,
+    low_ram: bool,
+    max_body_bytes: usize,
+    max_snapshot_chars: usize,
 }
 
 impl AppState {
@@ -36,6 +54,9 @@ impl AppState {
             max_vaults: 0,
             allowed_vaults: None,
             auth_failures: Arc::new(Mutex::new(HashMap::new())),
+            low_ram: false,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_snapshot_chars: DEFAULT_MAX_SNAPSHOT_CHARS,
         }
     }
 }
@@ -150,27 +171,40 @@ fn err_response(status: u16, msg: &str) -> Response<std::io::Cursor<Vec<u8>>> {
 }
 
 pub fn open_db(path: &Path) -> rusqlite::Result<Connection> {
+    open_db_with_tuning(path, DbTuning::default())
+}
+
+pub fn open_db_with_tuning(path: &Path, tuning: DbTuning) -> rusqlite::Result<Connection> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let conn = Connection::open(path)?;
-    configure_conn(&conn)?;
+    configure_conn(&conn, tuning)?;
     Ok(conn)
 }
 
 pub fn open_db_in_memory() -> rusqlite::Result<Connection> {
     let conn = Connection::open_in_memory()?;
-    configure_conn(&conn)?;
+    configure_conn(&conn, DbTuning::default())?;
     Ok(conn)
 }
 
-fn configure_conn(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+fn configure_conn(conn: &Connection, tuning: DbTuning) -> rusqlite::Result<()> {
+    let cache = tuning.cache_kib.max(64);
+    let mode = tuning.journal_mode;
+    let extra = if tuning.low_ram {
+        "PRAGMA mmap_size = 0; PRAGMA temp_store = FILE;"
+    } else {
+        ""
+    };
+    conn.execute_batch(&format!(
+        "PRAGMA journal_mode = {mode};
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;",
-    )?;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -{cache};
+         {extra}"
+    ))?;
     conn.execute_batch(SCHEMA_SQL)?;
     Ok(())
 }
@@ -255,7 +289,8 @@ fn is_rate_limited(state: &AppState, ip: &str, now: i64) -> bool {
 
 fn record_auth_failure(state: &AppState, ip: &str, now: i64) {
     let mut map = state.auth_failures.lock().unwrap();
-    if map.len() > 4096 {
+    let cap = if state.low_ram { 256 } else { 4096 };
+    if map.len() > cap {
         map.retain(|_, (_, start)| now - *start <= AUTH_FAIL_WINDOW_MS);
     }
     let entry = map.entry(ip.to_string()).or_insert((0, now));
@@ -353,7 +388,11 @@ pub fn handle_request(mut req: Request, state: &AppState) {
             return;
         }
         clear_auth_failures(state, &ip);
-        match load_snapshot_and_deltas(&conn, &vault_id, since, device.as_deref()) {
+        let res = load_snapshot_and_deltas(&conn, &vault_id, since, device.as_deref());
+        if state.low_ram {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
+        match res {
             Ok((snapshot, deltas)) => {
                 let _ = req.respond(json_response(200, &SyncGetResponse { head_seq, snapshot, deltas }));
             }
@@ -369,8 +408,9 @@ pub fn handle_request(mut req: Request, state: &AppState) {
         return;
     }
 
+    let max_body = state.max_body_bytes;
     if let Some(len) = req.body_length() {
-        if len > MAX_BODY_BYTES {
+        if len > max_body {
             let _ = req.respond(err_response(413, "Request body exceeds limit"));
             return;
         }
@@ -379,14 +419,14 @@ pub fn handle_request(mut req: Request, state: &AppState) {
     let mut body_bytes = Vec::new();
     if req
         .as_reader()
-        .take((MAX_BODY_BYTES + 1) as u64)
+        .take((max_body + 1) as u64)
         .read_to_end(&mut body_bytes)
         .is_err()
     {
         let _ = req.respond(err_response(400, "Unreadable request body"));
         return;
     }
-    if body_bytes.len() > MAX_BODY_BYTES {
+    if body_bytes.len() > max_body {
         let _ = req.respond(err_response(413, "Request body exceeds limit"));
         return;
     }
@@ -397,6 +437,8 @@ pub fn handle_request(mut req: Request, state: &AppState) {
             return;
         }
     };
+    // Free the raw upload buffer before loading or serializing any response snapshot.
+    drop(body_bytes);
     let device_id = body.device_id.trim().to_string();
     if device_id.is_empty() || device_id.len() > 64 {
         let _ = req.respond(err_response(400, "Invalid device_id"));
@@ -413,7 +455,7 @@ pub fn handle_request(mut req: Request, state: &AppState) {
         }
     }
     if let Some(s) = body.snapshot.as_ref() {
-        if s.cipher_b64.len() > MAX_SNAPSHOT_CHARS {
+        if s.cipher_b64.len() > state.max_snapshot_chars {
             let _ = req.respond(err_response(413, "Snapshot exceeds limit"));
             return;
         }
@@ -550,7 +592,11 @@ pub fn handle_request(mut req: Request, state: &AppState) {
         return;
     }
 
-    match load_snapshot_and_deltas(&conn, &vault_id, since, Some(&device_id)) {
+    let res = load_snapshot_and_deltas(&conn, &vault_id, since, Some(&device_id));
+    if state.low_ram {
+        let _ = conn.execute_batch("PRAGMA shrink_memory;");
+    }
+    match res {
         Ok((snapshot, deltas)) => {
             let _ = req.respond(json_response(
                 200,
@@ -563,12 +609,33 @@ pub fn handle_request(mut req: Request, state: &AppState) {
     }
 }
 
+fn env_bool(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => default,
+    }
+}
+
 pub fn serve_state(bind: &str, state: AppState) -> Result<(), String> {
     let server = Server::http(bind).map_err(|e| format!("bind {bind}: {e}"))?;
-    eprintln!("holo-sync listening on http://{bind}");
+    eprintln!(
+        "holo-sync listening on http://{bind} (low_ram={}, max_body_kb={})",
+        state.low_ram,
+        state.max_body_bytes / 1024
+    );
     for req in server.incoming_requests() {
-        let st = state.clone();
-        std::thread::spawn(move || handle_request(req, &st));
+        if state.low_ram {
+            // Single-threaded in low-RAM mode: avoids per-request OS thread stacks since DB calls share a Mutex anyway.
+            handle_request(req, &state);
+        } else {
+            let st = state.clone();
+            let _ = std::thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn(move || handle_request(req, &st));
+        }
     }
     Ok(())
 }
@@ -579,14 +646,11 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("./data/holo-sync.db"));
     let access_key = std::env::var("SYNC_ACCESS_KEY").ok().filter(|s| !s.is_empty());
-    let allow_new_vaults = !matches!(
-        std::env::var("SYNC_ALLOW_NEW_VAULTS")
-            .unwrap_or_else(|_| "true".into())
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "0" | "false" | "no" | "off"
-    );
+    let low_ram = env_bool("SYNC_LOW_RAM", false);
+    let allow_new_vaults = match std::env::var("SYNC_ALLOW_NEW_VAULTS") {
+        Ok(_) => env_bool("SYNC_ALLOW_NEW_VAULTS", true),
+        Err(_) => true,
+    };
     let max_vaults = std::env::var("SYNC_MAX_VAULTS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -601,11 +665,40 @@ fn main() {
         })
         .filter(|set| !set.is_empty());
 
-    let conn = open_db(&db_path).expect("failed to open sync sqlite db");
+    let cache_kib = std::env::var("SYNC_CACHE_KIB")
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(if low_ram { 256 } else { 2048 });
+    let journal_mode = match std::env::var("SYNC_JOURNAL_MODE")
+        .unwrap_or_else(|_| if low_ram { "delete".into() } else { "wal".into() })
+        .trim()
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "WAL" => "WAL",
+        "TRUNCATE" => "TRUNCATE",
+        _ => "DELETE",
+    };
+    let max_body_bytes = std::env::var("SYNC_MAX_BODY_KB")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|kb| kb.saturating_mul(1024).max(64 * 1024))
+        .unwrap_or(if low_ram { LOW_RAM_MAX_BODY_BYTES } else { DEFAULT_MAX_BODY_BYTES });
+    let max_snapshot_chars = std::env::var("SYNC_MAX_SNAPSHOT_KB")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|kb| kb.saturating_mul(1024).max(64 * 1024))
+        .unwrap_or(if low_ram { LOW_RAM_MAX_SNAPSHOT_CHARS } else { DEFAULT_MAX_SNAPSHOT_CHARS });
+
+    let conn = open_db_with_tuning(&db_path, DbTuning { low_ram, cache_kib, journal_mode })
+        .expect("failed to open sync sqlite db");
     let mut state = AppState::new(conn, access_key);
     state.allow_new_vaults = allow_new_vaults;
     state.max_vaults = max_vaults;
     state.allowed_vaults = allowed_vaults;
+    state.low_ram = low_ram;
+    state.max_body_bytes = max_body_bytes;
+    state.max_snapshot_chars = max_snapshot_chars;
     if let Err(e) = serve_state(&bind, state) {
         eprintln!("holo-sync error: {e}");
         std::process::exit(1);
@@ -733,8 +826,8 @@ mod tests {
         );
         assert_eq!(spam.0, 403);
 
-        // Attacker WITH valid API key sending > MAX_BODY_BYTES gets 413 cleanly without OOM
-        let huge = "X".repeat(MAX_BODY_BYTES + 1024);
+        // Attacker WITH valid API key sending > DEFAULT_MAX_BODY_BYTES gets 413 cleanly without OOM
+        let huge = "X".repeat(DEFAULT_MAX_BODY_BYTES + 1024);
         let oom = tiny_http_req(
             "POST",
             &format!("http://{addr}/v1/sync"),
@@ -762,6 +855,46 @@ mod tests {
             }
         }
         assert!(hit_429, "repeated wrong Bearer tokens must trigger 429 rate limiting");
+    }
+
+    #[test]
+    fn low_ram_mode_uses_delete_journal_and_caps_body_at_2mib() {
+        let dir = std::env::temp_dir().join(format!("holo-sync-lowram-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("sync.db");
+        let conn = open_db_with_tuning(
+            &db_path,
+            DbTuning { low_ram: true, cache_kib: 256, journal_mode: "DELETE" },
+        )
+        .unwrap();
+        let mut state = AppState::new(conn, None);
+        state.low_ram = true;
+        state.max_body_bytes = LOW_RAM_MAX_BODY_BYTES;
+        state.max_snapshot_chars = LOW_RAM_MAX_SNAPSHOT_CHARS;
+
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                handle_request(req, &state);
+            }
+        });
+
+        let vault = "e".repeat(32);
+        let auth = "Bearer lowram-token-0123456789";
+        let ok = tiny_http_post_json(
+            &format!("http://{addr}/v1/sync"),
+            &vault,
+            auth,
+            r#"{"device_id":"r1","since":0,"deltas":[{"client_id":"d1","created_ms":1,"cipher_b64":"AQID"}]}"#,
+        );
+        assert_eq!(ok.0, 200);
+        assert!(!dir.join("sync.db-wal").exists(), "DELETE mode leaves no persistent -wal file on small flash");
+
+        let over = "X".repeat(LOW_RAM_MAX_BODY_BYTES + 512);
+        let rej = tiny_http_post_json(&format!("http://{addr}/v1/sync"), &vault, auth, &over);
+        assert_eq!(rej.0, 413);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn tiny_http_req(

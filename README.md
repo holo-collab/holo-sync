@@ -87,6 +87,24 @@ You can also cross-compile a standalone ARM64 binary from a Linux host with Andr
 
 ---
 
+## Option D: Low-RAM / OpenWrt Routers
+
+Enable **`SYNC_LOW_RAM=true`** for routers and constrained devices (verified at **~2.6 MB idle RSS / ~4.4 MB peak RSS** on OpenWrt `ramips/mt7621`):
+
+- Drops raw upload JSON buffers immediately after parsing
+- Lowers SQLite cache to `256 KiB` (`mmap_size = 0`, `PRAGMA shrink_memory` after sync calls)
+- Uses single-threaded accept handling (no per-request OS thread stacks)
+- Defaults to `SYNC_JOURNAL_MODE=delete` (avoids keeping persistent `-wal`/`-shm` files on small flash)
+- Caps default upload limits to `2 MiB` (`SYNC_MAX_BODY_KB=2048`, `SYNC_MAX_SNAPSHOT_KB=1500`) — override via env vars if needed
+
+```bash
+SYNC_LOW_RAM=true SYNC_BIND=192.168.1.1:8787 SYNC_DB=/overlay/holo-sync/holo-sync.db ./holo-sync-server
+```
+
+*(Bind to your router's LAN IP or WireGuard/Tailscale interface rather than exposing plain HTTP to WAN.)*
+
+---
+
 ## Security & Quota Hardening
 - **Minimum 12-character passphrase:** Holo Manga requires >= 12 characters for your Sync Passphrase (Argon2id + XChaCha20-Poly1305).
 - **Rate limiting & size limits:** Both servers reject >8 MiB bodies cleanly (`413`) before allocating unbounded RAM and lock out IPs after 10 consecutive failed auth attempts in 60s (`429`).
