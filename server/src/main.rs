@@ -517,6 +517,7 @@ pub fn handle_request(mut req: Request, state: &AppState) {
     }
 
     if let Some(snap) = body.snapshot {
+        head_seq += 1;
         wrote = true;
         let created = if snap.created_ms > 0 { snap.created_ms } else { now };
         if tx
@@ -640,7 +641,7 @@ mod tests {
         );
         assert_eq!(r1.0, 200);
         let j1: SyncPostResponse = serde_json::from_str(&r1.1).unwrap();
-        assert_eq!(j1.head_seq, 1);
+        assert_eq!(j1.head_seq, 2);
         assert_eq!(j1.acked, 1);
 
         // 2. Push delta from desktop B
@@ -652,17 +653,17 @@ mod tests {
         );
         assert_eq!(r2.0, 200);
         let j2: SyncPostResponse = serde_json::from_str(&r2.1).unwrap();
-        assert_eq!(j2.head_seq, 2);
+        assert_eq!(j2.head_seq, 3);
         assert_eq!(j2.snapshot.unwrap().cipher_b64, "SNAP1");
 
         // 3. New device C restores with GET ?since=0
         let r3 = tiny_http_get(&format!("http://{addr}/v1/sync?since=0"), &vault, auth);
         assert_eq!(r3.0, 200);
         let j3: SyncGetResponse = serde_json::from_str(&r3.1).unwrap();
-        assert_eq!(j3.head_seq, 2);
+        assert_eq!(j3.head_seq, 3);
         assert_eq!(j3.snapshot.unwrap().cipher_b64, "SNAP1");
         assert_eq!(j3.deltas.len(), 1);
-        assert_eq!(j3.deltas[0].seq, 2);
+        assert_eq!(j3.deltas[0].seq, 3);
 
         // 4. Wrong token fails with 401
         let bad = tiny_http_get(&format!("http://{addr}/v1/sync?since=0"), &vault, "Bearer wrong-token-00000000");

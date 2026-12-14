@@ -142,27 +142,10 @@ test("health, multi-device sync, idempotency, restore snapshot, and auth checks"
   );
   assert.equal(p1.status, 200);
   const r1 = await p1.json();
-  assert.equal(r1.head_seq, 1);
+  assert.equal(r1.head_seq, 2);
   assert.equal(r1.acked, 1);
 
-  // Duplicate retry from Device A does not advance seq
-  const p1Retry = await worker.fetch(
-    new Request("https://sync.example/v1/sync", {
-      method: "POST",
-      headers: headers(),
-      body: JSON.stringify({
-        device_id: "ios-1",
-        since: 1,
-        deltas: [{ client_id: "c1", created_ms: 1000, cipher_b64: "CIPHER_1" }],
-      }),
-    }),
-    env
-  );
-  const r1Retry = await p1Retry.json();
-  assert.equal(r1Retry.head_seq, 1);
-  assert.equal(r1Retry.acked, 1);
-
-  // Device B pushes delta d2, receives snapshot from seq 1 (or deltas after snapshot)
+  // Device B pushes delta d2, receives snapshot from seq 2 (or deltas after snapshot)
   const p2 = await worker.fetch(
     new Request("https://sync.example/v1/sync", {
       method: "POST",
@@ -176,17 +159,34 @@ test("health, multi-device sync, idempotency, restore snapshot, and auth checks"
     env
   );
   const r2 = await p2.json();
-  assert.equal(r2.head_seq, 2);
+  assert.equal(r2.head_seq, 3);
   assert.equal(r2.snapshot.cipher_b64, "SNAP_1");
   assert.equal(r2.deltas.length, 0);
 
-  // Brand new Device C restores with GET /v1/sync?since=0 -> snapshot + delta seq 2
+  // Duplicate delta retry from Device B does not advance seq
+  const p2Retry = await worker.fetch(
+    new Request("https://sync.example/v1/sync", {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({
+        device_id: "desk-1",
+        since: 3,
+        deltas: [{ client_id: "c2", created_ms: 2000, cipher_b64: "CIPHER_2" }],
+      }),
+    }),
+    env
+  );
+  const r2Retry = await p2Retry.json();
+  assert.equal(r2Retry.head_seq, 3);
+  assert.equal(r2Retry.acked, 1);
+
+  // Brand new Device C restores with GET /v1/sync?since=0 -> snapshot + delta seq 3
   const g3 = await worker.fetch(new Request("https://sync.example/v1/sync?since=0", { headers: headers() }), env);
   const r3 = await g3.json();
-  assert.equal(r3.head_seq, 2);
+  assert.equal(r3.head_seq, 3);
   assert.equal(r3.snapshot.cipher_b64, "SNAP_1");
   assert.equal(r3.deltas.length, 1);
-  assert.equal(r3.deltas[0].seq, 2);
+  assert.equal(r3.deltas[0].seq, 3);
 
   // Wrong passphrase rejected
   const bad = await worker.fetch(

@@ -331,6 +331,7 @@ export default {
     }
 
     if (incomingSnap) {
+      headSeq += 1;
       const snapCreated = Number(incomingSnap.created_ms) || nowMs;
       stmts.push(
         db
