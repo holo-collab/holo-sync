@@ -1,0 +1,13 @@
+services:
+  holo-sync:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    volumes:
+      - ./data:/data
+    environment:
+      - SYNC_BIND=0.0.0.0:8787
+      - SYNC_DB=/data/holo-sync.db
+      # Optional shared gate secret if exposing to the internet:
+      # - SYNC_ACCESS_KEY=your-optional-gate-key

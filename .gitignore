@@ -1,0 +1,6 @@
+server/target/
+worker/node_modules/
+.wrangler/
+*.db
+*.db-*
+.DS_Store

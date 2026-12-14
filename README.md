@@ -1,0 +1,67 @@
+# holo-sync
+
+Optional, zero-knowledge **DIY Sync Server** for [Holo Manga](https://github.com/holo-collab/holo-manga).
+
+Syncs your **library, reading/watching progress, history, categories, extension repo URLs, and tracker links** across Desktop, Android, and iOS — and lets you restore everything onto a new device just by pointing it to your server and entering your Sync Passphrase.
+
+- **Optional:** Holo Manga works completely offline/standalone without configuring sync.
+- **Zero-knowledge E2EE:** Every delta and snapshot is compressed and encrypted (`XChaCha20-Poly1305` + `Argon2id`) on the client before upload. The server only ever stores opaque base64 ciphertext.
+- **Two identical backends sharing one HTTP v1 protocol:**
+  1. **Cloudflare Free Tier (`worker/`)**: Cloudflare Worker + D1 SQLite (5M reads / 100k writes per day free).
+  2. **Home Self-Hosted (`server/`)**: Single lightweight Rust binary (`tiny_http` + bundled SQLite) or Docker container.
+
+---
+
+## Option A: Deploy Free on Cloudflare Workers + D1
+
+1. Install dependencies:
+   ```bash
+   cd worker
+   npm install
+   ```
+2. Log in to Cloudflare & create your free D1 database:
+   ```bash
+   npx wrangler login
+   npx wrangler d1 create holo-sync
+   ```
+3. Paste the printed `database_id` into `worker/wrangler.toml`, then initialize the schema:
+   ```bash
+   npx wrangler d1 execute holo-sync --remote --file=../schema.sql
+   ```
+4. Deploy:
+   ```bash
+   npx wrangler deploy
+   ```
+   *(Optional)* Add an access gate key so only your devices can create/write vaults on your Worker URL:
+   ```bash
+   npx wrangler secret put SYNC_ACCESS_KEY
+   ```
+
+---
+
+## Option B: Self-Host at Home (Docker or Native Binary)
+
+### With Docker Compose
+```bash
+docker compose up -d --build
+```
+Your server listens on port `8787` (`http://<your-lan-ip>:8787`) and stores `data/holo-sync.db`.
+
+### Native Binary
+```bash
+cd server
+SYNC_BIND=0.0.0.0:8787 SYNC_DB=./holo-sync.db cargo run --release
+```
+
+Expose securely outside your LAN with **Tailscale**, a reverse proxy (Caddy/Nginx), or a **Cloudflare Tunnel** (`cloudflared tunnel`).
+
+---
+
+## API Overview (`v1`)
+- `GET /v1/health` -> `{ "ok": true, "server": "holo-sync", "version": 1 }`
+- `GET /v1/sync?since=<seq>&device=<id>`
+  - Headers: `X-Holo-Vault: <vault_id_hex>`, `Authorization: Bearer <auth_token>` (plus optional `X-Holo-Access`)
+  - Returns `{ head_seq, snapshot, deltas }` (if `since == 0` or behind latest snapshot, returns latest encrypted snapshot + only deltas newer than `snapshot.seq`).
+- `POST /v1/sync`
+  - Body: `{ device_id, since, deltas: [{ client_id, created_ms, cipher_b64 }], snapshot?: { created_ms, cipher_b64 } }`
+  - Deduplicates by `(vault_id, device_id, client_id)` and returns `{ head_seq, acked, snapshot, deltas }` from other devices.

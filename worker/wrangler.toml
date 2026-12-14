@@ -1,0 +1,15 @@
+name = "holo-sync"
+main = "src/worker.js"
+compatibility_date = "2026-01-01"
+
+# Create your free D1 database once with:
+#   npx wrangler d1 create holo-sync
+# Then paste its database_id below and initialize the schema:
+#   npx wrangler d1 execute holo-sync --remote --file=../schema.sql
+[[d1_databases]]
+binding = "DB"
+database_name = "holo-sync"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Optional: restrict your worker so only people with your access key can create/use vaults:
+#   npx wrangler secret put SYNC_ACCESS_KEY

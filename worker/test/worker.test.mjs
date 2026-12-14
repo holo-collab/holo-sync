@@ -1,0 +1,205 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import worker from "../src/worker.js";
+
+/** Minimal faithful mock of Cloudflare D1 for the SQL used in worker.js. */
+function makeD1Mock() {
+  const vaults = new Map();
+  const snapshots = new Map();
+  const deltas = [];
+
+  function exec(sql, args, mode) {
+    const q = sql.replace(/\s+/g, " ").trim();
+    if (q.startsWith("SELECT auth_hash, head_seq FROM vaults WHERE vault_id")) {
+      const v = vaults.get(args[0]) || null;
+      return mode === "first" ? v : { results: v ? [v] : [] };
+    }
+    if (q.startsWith("INSERT OR IGNORE INTO vaults")) {
+      const [id, auth_hash, now] = args;
+      if (!vaults.has(id)) {
+        vaults.set(id, { vault_id: id, auth_hash, head_seq: 0, created_ms: now, updated_ms: now });
+      }
+      return { success: true };
+    }
+    if (q.startsWith("UPDATE vaults SET head_seq")) {
+      const [head_seq, updated_ms, id] = args;
+      const v = vaults.get(id);
+      if (v) {
+        v.head_seq = head_seq;
+        v.updated_ms = updated_ms;
+      }
+      return { success: true };
+    }
+    if (q.startsWith("SELECT seq, created_ms, cipher_b64 FROM snapshots WHERE vault_id")) {
+      const s = snapshots.get(args[0]) || null;
+      return mode === "first" ? s : { results: s ? [s] : [] };
+    }
+    if (q.startsWith("INSERT OR REPLACE INTO snapshots")) {
+      const [vault_id, seq, created_ms, cipher_b64] = args;
+      snapshots.set(vault_id, { vault_id, seq, created_ms, cipher_b64 });
+      return { success: true };
+    }
+    if (q.startsWith("SELECT 1 AS ok FROM deltas WHERE vault_id")) {
+      const [vault_id, device_id, client_id] = args;
+      const hit = deltas.some((d) => d.vault_id === vault_id && d.device_id === device_id && d.client_id === client_id);
+      return hit ? { ok: 1 } : null;
+    }
+    if (q.startsWith("INSERT INTO deltas")) {
+      const [vault_id, seq, device_id, client_id, created_ms, cipher_b64] = args;
+      deltas.push({ vault_id, seq, device_id, client_id, created_ms, cipher_b64 });
+      return { success: true };
+    }
+    if (q.startsWith("DELETE FROM deltas WHERE vault_id")) {
+      const [vault_id, beforeSeq] = args;
+      for (let i = deltas.length - 1; i >= 0; i--) {
+        if (deltas[i].vault_id === vault_id && deltas[i].seq < beforeSeq) {
+          deltas.splice(i, 1);
+        }
+      }
+      return { success: true };
+    }
+    if (q.includes("FROM deltas WHERE vault_id = ?1 AND seq > ?2 AND device_id != ?3")) {
+      const [vault_id, since, device_id] = args;
+      const results = deltas
+        .filter((d) => d.vault_id === vault_id && d.seq > since && d.device_id !== device_id)
+        .sort((a, b) => a.seq - b.seq);
+      return { results };
+    }
+    if (q.includes("FROM deltas WHERE vault_id = ?1 AND seq > ?2")) {
+      const [vault_id, since] = args;
+      const results = deltas.filter((d) => d.vault_id === vault_id && d.seq > since).sort((a, b) => a.seq - b.seq);
+      return { results };
+    }
+    throw new Error(`Unhandled SQL in mock: ${q}`);
+  }
+
+  return {
+    prepare(sql) {
+      let args = [];
+      const stmt = {
+        bind(...b) {
+          args = b;
+          return stmt;
+        },
+        async first() {
+          return exec(sql, args, "first");
+        },
+        async all() {
+          return exec(sql, args, "all");
+        },
+        async run() {
+          return exec(sql, args, "run");
+        },
+        _execNow() {
+          return exec(sql, args, "run");
+        },
+      };
+      return stmt;
+    },
+    async batch(stmts) {
+      return stmts.map((s) => s._execNow());
+    },
+  };
+}
+
+const VAULT = "a".repeat(32);
+const TOKEN = "secret-auth-token-0123456789";
+
+function headers(token = TOKEN, extra = {}) {
+  return {
+    "content-type": "application/json",
+    "x-holo-vault": VAULT,
+    authorization: `Bearer ${token}`,
+    ...extra,
+  };
+}
+
+test("health, multi-device sync, idempotency, restore snapshot, and auth checks", async () => {
+  const env = { DB: makeD1Mock() };
+
+  // Health endpoint
+  const h = await worker.fetch(new Request("https://sync.example/v1/health"), env);
+  assert.equal(h.status, 200);
+  const hb = await h.json();
+  assert.equal(hb.ok, true);
+
+  // Device A pushes delta d1 + initial snapshot
+  const p1 = await worker.fetch(
+    new Request("https://sync.example/v1/sync", {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({
+        device_id: "ios-1",
+        since: 0,
+        deltas: [{ client_id: "c1", created_ms: 1000, cipher_b64: "CIPHER_1" }],
+        snapshot: { created_ms: 1000, cipher_b64: "SNAP_1" },
+      }),
+    }),
+    env
+  );
+  assert.equal(p1.status, 200);
+  const r1 = await p1.json();
+  assert.equal(r1.head_seq, 1);
+  assert.equal(r1.acked, 1);
+
+  // Duplicate retry from Device A does not advance seq
+  const p1Retry = await worker.fetch(
+    new Request("https://sync.example/v1/sync", {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({
+        device_id: "ios-1",
+        since: 1,
+        deltas: [{ client_id: "c1", created_ms: 1000, cipher_b64: "CIPHER_1" }],
+      }),
+    }),
+    env
+  );
+  const r1Retry = await p1Retry.json();
+  assert.equal(r1Retry.head_seq, 1);
+  assert.equal(r1Retry.acked, 1);
+
+  // Device B pushes delta d2, receives snapshot from seq 1 (or deltas after snapshot)
+  const p2 = await worker.fetch(
+    new Request("https://sync.example/v1/sync", {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({
+        device_id: "desk-1",
+        since: 0,
+        deltas: [{ client_id: "c2", created_ms: 2000, cipher_b64: "CIPHER_2" }],
+      }),
+    }),
+    env
+  );
+  const r2 = await p2.json();
+  assert.equal(r2.head_seq, 2);
+  assert.equal(r2.snapshot.cipher_b64, "SNAP_1");
+  assert.equal(r2.deltas.length, 0);
+
+  // Brand new Device C restores with GET /v1/sync?since=0 -> snapshot + delta seq 2
+  const g3 = await worker.fetch(new Request("https://sync.example/v1/sync?since=0", { headers: headers() }), env);
+  const r3 = await g3.json();
+  assert.equal(r3.head_seq, 2);
+  assert.equal(r3.snapshot.cipher_b64, "SNAP_1");
+  assert.equal(r3.deltas.length, 1);
+  assert.equal(r3.deltas[0].seq, 2);
+
+  // Wrong passphrase rejected
+  const bad = await worker.fetch(
+    new Request("https://sync.example/v1/sync?since=0", { headers: headers("wrong-passphrase-12345") }),
+    env
+  );
+  assert.equal(bad.status, 401);
+});
+
+test("optional SYNC_ACCESS_KEY gates worker access", async () => {
+  const env = { DB: makeD1Mock(), SYNC_ACCESS_KEY: "my-gate-secret" };
+  const denied = await worker.fetch(new Request("https://sync.example/v1/sync?since=0", { headers: headers() }), env);
+  assert.equal(denied.status, 403);
+  const ok = await worker.fetch(
+    new Request("https://sync.example/v1/sync?since=0", { headers: headers(TOKEN, { "x-holo-access": "my-gate-secret" }) }),
+    env
+  );
+  assert.equal(ok.status, 200);
+});
