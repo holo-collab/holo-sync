@@ -114,6 +114,20 @@ Build with `--features cloudflare-tunnel` (powered by [`libcfd`](https://github.
 SYNC_LOW_RAM=true SYNC_BIND=192.168.1.1:8787 SYNC_ACCESS_KEY="my-secret" SYNC_CF_TOKEN="<token>" ./holo-sync-server
 ```
 
+### Embedded Rust Tailscale Mesh (`feat/tailscale-mesh` experimental)
+Build with `--features tailscale-mesh` (powered by [`arkitekt-mesh`](https://github.com/arkitektio/arkitekt-mesh)) for private sync directly over your Tailscale tailnet (`100.x.y.z`) without Go `tailscaled` or a kernel `tun` interface:
+- `SYNC_TS_ENABLED=true`: Joins the tailnet (also auto-enabled when `SYNC_TS_AUTH_KEY` or `SYNC_TS_CONTROL_URL` is set)
+- `SYNC_TS_AUTH_KEY`: Tailscale auth key (`tskey-auth-...`) for headless first join (or omit and approve the printed login URL once)
+- `SYNC_TS_HOSTNAME`: Node name on your tailnet (default `holo-sync`)
+- `SYNC_TS_PORT`: TCP port inside the tailnet (defaults to the `SYNC_BIND` port or `8787`)
+- `SYNC_TS_IDENTITY`: Path to persisted node identity JSON (default: `<db_dir>/tailscale-identity.json`)
+- `SYNC_TS_CONTROL_URL`: Control server URL (default `https://controlplane.tailscale.com`, also works with Headscale)
+- `SYNC_BIND=none`: Optional; disables the LAN HTTP listener if you only want Tailscale access
+
+```bash
+SYNC_LOW_RAM=true SYNC_BIND=none SYNC_TS_HOSTNAME=holo-router SYNC_TS_AUTH_KEY="tskey-auth-..." SYNC_DB=/overlay/holo-sync/holo-sync.db ./holo-sync-server
+```
+
 ---
 
 ## Security & Quota Hardening

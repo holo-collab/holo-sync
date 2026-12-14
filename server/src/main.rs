@@ -853,6 +853,416 @@ mod cf {
     }
 }
 
+#[cfg(feature = "tailscale-mesh")]
+mod ts {
+    use super::*;
+    use mesh::driver::{Config, Limits, MeshError, Node};
+    use mesh::keys::NodeIdentity;
+    use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+
+    const MAX_HEADER_BYTES: usize = 16 * 1024;
+    const HTTP_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    pub fn load_or_create_identity(path: &Path) -> Result<NodeIdentity, String> {
+        if path.is_file() {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("read tailscale identity {}: {e}", path.display()))?;
+            return serde_json::from_slice(&bytes)
+                .map_err(|e| format!("parse tailscale identity {}: {e}", path.display()));
+        }
+        let identity = NodeIdentity::generate();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+            }
+        }
+        let json = serde_json::to_vec_pretty(&identity)
+            .map_err(|e| format!("serialize tailscale identity: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| format!("create tailscale identity {}: {e}", path.display()))?;
+            f.write_all(&json)
+                .map_err(|e| format!("write tailscale identity {}: {e}", path.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(path, &json)
+                .map_err(|e| format!("write tailscale identity {}: {e}", path.display()))?;
+        }
+        Ok(identity)
+    }
+
+    fn reason_phrase(status: u16) -> &'static str {
+        match status {
+            200 => "OK",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            408 => "Request Timeout",
+            413 => "Payload Too Large",
+            429 => "Too Many Requests",
+            431 => "Request Header Fields Too Large",
+            500 => "Internal Server Error",
+            _ => "OK",
+        }
+    }
+
+    async fn write_api_response<W: AsyncWrite + Unpin>(
+        writer: &mut W,
+        resp: ApiResponse,
+    ) -> std::io::Result<()> {
+        let head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            resp.status,
+            reason_phrase(resp.status),
+            resp.body.len()
+        );
+        writer.write_all(head.as_bytes()).await?;
+        writer.write_all(&resp.body).await?;
+        writer.flush().await
+    }
+
+    async fn read_header_block<R: AsyncRead + Unpin>(
+        reader: &mut R,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>, ApiResponse> {
+        let mut buf = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 1024];
+        loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let end = pos + 4;
+                let leftover = buf[end..].to_vec();
+                buf.truncate(pos);
+                return Ok(Some((buf, leftover)));
+            }
+            if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+                let end = pos + 2;
+                let leftover = buf[end..].to_vec();
+                buf.truncate(pos);
+                return Ok(Some((buf, leftover)));
+            }
+            if buf.len() >= MAX_HEADER_BYTES {
+                return Err(api_err(431, "Headers too large"));
+            }
+            let n = reader
+                .read(&mut tmp)
+                .await
+                .map_err(|_| api_err(400, "Unreadable HTTP request"))?;
+            if n == 0 {
+                return if buf.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(api_err(400, "Incomplete HTTP request"))
+                };
+            }
+            let take = n.min(MAX_HEADER_BYTES - buf.len());
+            buf.extend_from_slice(&tmp[..take]);
+            if take < n {
+                return Err(api_err(431, "Headers too large"));
+            }
+        }
+    }
+
+    async fn read_chunked_body<R: AsyncRead + Unpin>(
+        reader: R,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ApiResponse> {
+        let mut br = BufReader::new(reader);
+        let mut out = Vec::new();
+        loop {
+            let mut line = String::new();
+            let n = br
+                .read_line(&mut line)
+                .await
+                .map_err(|_| api_err(400, "Invalid chunked encoding"))?;
+            if n == 0 {
+                return Err(api_err(400, "Unexpected EOF in chunked body"));
+            }
+            let size_hex = line
+                .trim_end_matches(&['\r', '\n'][..])
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            let size = usize::from_str_radix(size_hex, 16)
+                .map_err(|_| api_err(400, "Invalid chunk size"))?;
+            if size == 0 {
+                loop {
+                    let mut trailer = String::new();
+                    let tn = br
+                        .read_line(&mut trailer)
+                        .await
+                        .map_err(|_| api_err(400, "Invalid chunked trailer"))?;
+                    if tn == 0 || trailer == "\r\n" || trailer == "\n" {
+                        break;
+                    }
+                }
+                return Ok(out);
+            }
+            if out.len().saturating_add(size) > max_bytes {
+                return Err(api_err(413, "Request body exceeds limit"));
+            }
+            let start = out.len();
+            out.resize(start + size, 0);
+            br.read_exact(&mut out[start..])
+                .await
+                .map_err(|_| api_err(400, "Truncated HTTP chunk"))?;
+            let mut crlf = [0u8; 1];
+            br.read_exact(&mut crlf)
+                .await
+                .map_err(|_| api_err(400, "Missing chunk terminator"))?;
+            if crlf[0] == b'\r' {
+                br.read_exact(&mut crlf)
+                    .await
+                    .map_err(|_| api_err(400, "Missing chunk LF"))?;
+            }
+            if crlf[0] != b'\n' {
+                return Err(api_err(400, "Invalid chunk terminator"));
+            }
+        }
+    }
+
+    pub async fn serve_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
+        mut stream: S,
+        remote_ip: Option<&str>,
+        state: AppState,
+    ) {
+        let header_res = tokio::time::timeout(HTTP_IO_TIMEOUT, read_header_block(&mut stream)).await;
+        let (head_bytes, leftover) = match header_res {
+            Ok(Ok(Some(v))) => v,
+            Ok(Ok(None)) => return,
+            Ok(Err(resp)) => {
+                let _ = write_api_response(&mut stream, resp).await;
+                let _ = stream.shutdown().await;
+                return;
+            }
+            Err(_) => {
+                let _ = write_api_response(&mut stream, api_err(408, "Request timeout")).await;
+                let _ = stream.shutdown().await;
+                return;
+            }
+        };
+
+        let head_str = match std::str::from_utf8(&head_bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = write_api_response(&mut stream, api_err(400, "Invalid HTTP headers")).await;
+                let _ = stream.shutdown().await;
+                return;
+            }
+        };
+        let mut lines = head_str.split('\n').map(|l| l.trim_end_matches('\r'));
+        let Some(req_line) = lines.next() else {
+            let _ = write_api_response(&mut stream, api_err(400, "Empty HTTP request")).await;
+            let _ = stream.shutdown().await;
+            return;
+        };
+        let mut parts = req_line.split_whitespace();
+        let (Some(method), Some(raw_url), Some(version)) = (parts.next(), parts.next(), parts.next()) else {
+            let _ = write_api_response(&mut stream, api_err(400, "Malformed HTTP request line")).await;
+            let _ = stream.shutdown().await;
+            return;
+        };
+        if !version.starts_with("HTTP/1.") {
+            let _ = write_api_response(&mut stream, api_err(400, "Unsupported HTTP version")).await;
+            let _ = stream.shutdown().await;
+            return;
+        }
+
+        let mut headers = Vec::new();
+        let mut content_len: Option<usize> = None;
+        let mut is_chunked = false;
+        let mut expect_continue = false;
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            let Some((name, val)) = line.split_once(':') else {
+                let _ = write_api_response(&mut stream, api_err(400, "Malformed HTTP header")).await;
+                let _ = stream.shutdown().await;
+                return;
+            };
+            let name = name.trim();
+            let val = val.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                match val.parse::<usize>() {
+                    Ok(n) => content_len = Some(n),
+                    Err(_) => {
+                        let _ = write_api_response(&mut stream, api_err(400, "Invalid Content-Length")).await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
+                }
+            } else if name.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if name.eq_ignore_ascii_case("expect")
+                && val.eq_ignore_ascii_case("100-continue")
+            {
+                expect_continue = true;
+            }
+            headers.push((name.to_string(), val.to_string()));
+        }
+
+        let resp = match preflight_request(method, raw_url, &headers, content_len, remote_ip, &state) {
+            Preflight::Done(r) => r,
+            Preflight::NeedPostBody { vault_id, auth_hash, ip } => {
+                if expect_continue {
+                    let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+                    let _ = stream.flush().await;
+                }
+                let max_body = state.max_body_bytes;
+                let (mut rd, mut wr) = tokio::io::split(stream);
+                let mut chained = AsyncReadExt::chain(std::io::Cursor::new(leftover), &mut rd);
+                let body_res = tokio::time::timeout(HTTP_IO_TIMEOUT, async {
+                    if is_chunked {
+                        read_chunked_body(&mut chained, max_body).await
+                    } else if let Some(len) = content_len {
+                        if len > max_body {
+                            return Err(api_err(413, "Request body exceeds limit"));
+                        }
+                        let mut body = vec![0u8; len];
+                        chained
+                            .read_exact(&mut body)
+                            .await
+                            .map_err(|_| api_err(400, "Incomplete request body"))?;
+                        Ok(body)
+                    } else {
+                        Ok(Vec::new())
+                    }
+                })
+                .await;
+                let r = match body_res {
+                    Ok(Ok(body_bytes)) => {
+                        let st_post = state.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            finish_post_sync(vault_id, auth_hash, ip, body_bytes, &st_post)
+                        })
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(_) => api_err(500, "Internal sync error"),
+                        }
+                    }
+                    Ok(Err(err_resp)) => err_resp,
+                    Err(_) => api_err(408, "Request body timeout"),
+                };
+                let _ = write_api_response(&mut wr, r).await;
+                let _ = wr.shutdown().await;
+                return;
+            }
+        };
+
+        let _ = write_api_response(&mut stream, resp).await;
+        let _ = stream.shutdown().await;
+    }
+
+    pub fn run_tailscale(
+        control_url: String,
+        hostname: String,
+        auth_key: Option<String>,
+        identity_path: PathBuf,
+        port: u16,
+        state: AppState,
+    ) -> Result<(), String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))?;
+
+        let identity = load_or_create_identity(&identity_path)?;
+
+        rt.block_on(async move {
+            let mut delay_secs = 5u64;
+            let mut last_login_url: Option<String> = None;
+            loop {
+                let cfg = Config {
+                    control_url: control_url.clone(),
+                    identity: identity.clone(),
+                    auth_key: auth_key.clone(),
+                    hostname: hostname.clone(),
+                    ephemeral: false,
+                    tags: Vec::new(),
+                    direct: true,
+                    limits: if state.low_ram { Limits::small() } else { Limits::default() },
+                };
+
+                match Node::start(cfg).await {
+                    Ok(node) => {
+                        delay_secs = 5;
+                        last_login_url = None;
+                        let addrs: Vec<String> = node
+                            .addresses()
+                            .iter()
+                            .map(|ip| match ip {
+                                std::net::IpAddr::V4(v4) => format!("http://{v4}:{port}"),
+                                std::net::IpAddr::V6(v6) => format!("http://[{v6}]:{port}"),
+                            })
+                            .collect();
+                        eprintln!(
+                            "holo-sync tailscale connected as '{hostname}' ({})",
+                            addrs.join(", ")
+                        );
+                        match node.listen(port) {
+                            Ok(mut listener) => loop {
+                                tokio::select! {
+                                    accepted = listener.accept() => match accepted {
+                                        Ok((stream, remote)) => {
+                                            let st = state.clone();
+                                            let remote_ip = remote.ip().to_string();
+                                            tokio::spawn(async move {
+                                                serve_http_stream(stream, Some(&remote_ip), st).await;
+                                            });
+                                        }
+                                        Err(err) => {
+                                            eprintln!("holo-sync tailscale accept error: {err}");
+                                            break;
+                                        }
+                                    },
+                                    _ = tokio::signal::ctrl_c() => return Ok(()),
+                                }
+                            },
+                            Err(err) => {
+                                eprintln!("holo-sync tailscale listen(:{port}) error: {err}");
+                            }
+                        }
+                    }
+                    Err(MeshError::NeedsLogin(Some(url))) => {
+                        if last_login_url.as_deref() != Some(url.as_str()) {
+                            eprintln!(
+                                "holo-sync tailscale needs authorization; open: {url} (or set SYNC_TS_AUTH_KEY)"
+                            );
+                            last_login_url = Some(url);
+                        }
+                    }
+                    Err(MeshError::NeedsLogin(None)) => {
+                        eprintln!("holo-sync tailscale needs authorization; set SYNC_TS_AUTH_KEY");
+                    }
+                    Err(err) => {
+                        eprintln!("holo-sync tailscale error: {err}; retrying in {delay_secs}s");
+                    }
+                }
+
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(delay_secs)) => {}
+                    _ = tokio::signal::ctrl_c() => return Ok(()),
+                }
+                delay_secs = (delay_secs * 2).min(60);
+            }
+        })
+    }
+}
+
 fn main() {
     let bind = std::env::var("SYNC_BIND").unwrap_or_else(|_| "0.0.0.0:8787".to_string());
     let db_path: PathBuf = std::env::var("SYNC_DB")
@@ -917,6 +1327,31 @@ fn main() {
     let cf_quick = env_bool("SYNC_CF_QUICK", false);
     let cf_transport = std::env::var("SYNC_CF_TRANSPORT").unwrap_or_else(|_| "auto".to_string());
     let cf_enabled = cf_token.is_some() || cf_quick;
+
+    let ts_auth_key = std::env::var("SYNC_TS_AUTH_KEY").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let ts_control_url = std::env::var("SYNC_TS_CONTROL_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let ts_enabled = env_bool("SYNC_TS_ENABLED", false) || ts_auth_key.is_some() || ts_control_url.is_some();
+    let ts_control_url = ts_control_url.unwrap_or_else(|| "https://controlplane.tailscale.com".to_string());
+    let ts_hostname = std::env::var("SYNC_TS_HOSTNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "holo-sync".to_string());
+    let ts_port: u16 = std::env::var("SYNC_TS_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .or_else(|| bind.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()))
+        .unwrap_or(8787);
+    let ts_identity_path: PathBuf = std::env::var("SYNC_TS_IDENTITY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| db_path.with_file_name("tailscale-identity.json"));
+
     let bind_disabled = matches!(
         bind.trim().to_ascii_lowercase().as_str(),
         "" | "none" | "off"
@@ -925,7 +1360,7 @@ fn main() {
     if cf_enabled {
         #[cfg(feature = "cloudflare-tunnel")]
         {
-            if bind_disabled {
+            if bind_disabled && !ts_enabled {
                 if let Err(e) = cf::run_tunnel(cf_token, cf_quick, &cf_transport, state) {
                     eprintln!("holo-sync error: {e}");
                     std::process::exit(1);
@@ -946,6 +1381,48 @@ fn main() {
         {
             let _ = (cf_token, cf_quick, cf_transport);
             eprintln!("holo-sync error: SYNC_CF_TOKEN / SYNC_CF_QUICK requires building with --features cloudflare-tunnel");
+            std::process::exit(1);
+        }
+    }
+
+    if ts_enabled {
+        #[cfg(feature = "tailscale-mesh")]
+        {
+            if bind_disabled {
+                if let Err(e) = ts::run_tailscale(
+                    ts_control_url,
+                    ts_hostname,
+                    ts_auth_key,
+                    ts_identity_path,
+                    ts_port,
+                    state,
+                ) {
+                    eprintln!("holo-sync error: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            let st_ts = state.clone();
+            let _ = std::thread::Builder::new()
+                .name("tailscale-mesh".into())
+                .stack_size(512 * 1024)
+                .spawn(move || {
+                    if let Err(e) = ts::run_tailscale(
+                        ts_control_url,
+                        ts_hostname,
+                        ts_auth_key,
+                        ts_identity_path,
+                        ts_port,
+                        st_ts,
+                    ) {
+                        eprintln!("holo-sync tailscale error: {e}");
+                    }
+                });
+        }
+        #[cfg(not(feature = "tailscale-mesh"))]
+        {
+            let _ = (ts_auth_key, ts_control_url, ts_hostname, ts_port, ts_identity_path);
+            eprintln!("holo-sync error: SYNC_TS_* requires building with --features tailscale-mesh");
             std::process::exit(1);
         }
     }
@@ -1221,5 +1698,77 @@ mod tests {
         let (head, body) = raw.split_once("\r\n\r\n").unwrap();
         let code = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
         (code, body.to_string())
+    }
+
+    #[cfg(feature = "tailscale-mesh")]
+    #[test]
+    fn tailscale_http_stream_roundtrip_and_chunked_and_limits() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let conn = open_db_with_tuning(
+            Path::new(":memory:"),
+            DbTuning { low_ram: true, cache_kib: 256, journal_mode: "DELETE" },
+        )
+        .unwrap();
+        let mut st = AppState::new(conn, Some("gate-secret".to_string()));
+        st.low_ram = true;
+        st.max_body_bytes = 256;
+
+        let vault = "0123456789abcdef0123456789abcdef";
+        let auth = "Bearer tok_tailscale_mesh_1234";
+
+        let call = |req_bytes: Vec<u8>| {
+            let st_c = st.clone();
+            rt.block_on(async move {
+                let (mut client, server) = tokio::io::duplex(4096);
+                let srv = tokio::spawn(async move {
+                    ts::serve_http_stream(server, Some("100.64.0.2"), st_c).await;
+                });
+                client.write_all(&req_bytes).await.unwrap();
+                client.shutdown().await.unwrap();
+                let mut raw = String::new();
+                client.read_to_string(&mut raw).await.unwrap();
+                srv.await.unwrap();
+                parse_http_reply(&raw)
+            })
+        };
+
+        let (c_health, b_health) = call(
+            b"GET /v1/health HTTP/1.1\r\nHost: ts\r\n\r\n".to_vec(),
+        );
+        assert_eq!(c_health, 200);
+        assert!(b_health.contains("\"ok\":true"));
+
+        let (c_forbidden, _) = call(format!(
+            "POST /v1/sync HTTP/1.1\r\nHost: ts\r\nContent-Length: 2\r\nX-Holo-Vault: {vault}\r\nAuthorization: {auth}\r\n\r\n{{}}"
+        ).into_bytes());
+        assert_eq!(c_forbidden, 403);
+
+        let body1 = r#"{"device_id":"ph","since":0,"deltas":[{"client_id":"d1","created_ms":1,"cipher_b64":"AQID"}]}"#;
+        let (c_post, b_post) = call(format!(
+            "POST /v1/sync HTTP/1.1\r\nHost: ts\r\nX-Holo-Access: gate-secret\r\nX-Holo-Vault: {vault}\r\nAuthorization: {auth}\r\nContent-Length: {}\r\n\r\n{body1}",
+            body1.len()
+        ).into_bytes());
+        assert_eq!(c_post, 200, "post: {b_post}");
+        assert!(b_post.contains("\"head_seq\":1"));
+
+        let body2 = r#"{"device_id":"pc","since":0,"deltas":[{"client_id":"d2","created_ms":2,"cipher_b64":"BAUG"}]}"#;
+        let chunked = format!("{:x}\r\n{body2}\r\n0\r\n\r\n", body2.len());
+        let (c_chunk, b_chunk) = call(format!(
+            "POST /v1/sync HTTP/1.1\r\nHost: ts\r\nX-Holo-Access: gate-secret\r\nX-Holo-Vault: {vault}\r\nAuthorization: {auth}\r\nTransfer-Encoding: chunked\r\n\r\n{chunked}"
+        ).into_bytes());
+        assert_eq!(c_chunk, 200, "chunked: {b_chunk}");
+        assert!(b_chunk.contains("\"head_seq\":2"));
+
+        let over = format!(r#"{{"device_id":"pc","since":0,"snapshot":{{"base_seq":0,"cipher_b64":"{}"}}}}"#, "A".repeat(300));
+        let over_chunk = format!("{:x}\r\n{over}\r\n0\r\n\r\n", over.len());
+        let (c_over, _) = call(format!(
+            "POST /v1/sync HTTP/1.1\r\nHost: ts\r\nX-Holo-Access: gate-secret\r\nX-Holo-Vault: {vault}\r\nAuthorization: {auth}\r\nTransfer-Encoding: chunked\r\n\r\n{over_chunk}"
+        ).into_bytes());
+        assert_eq!(c_over, 413);
     }
 }
