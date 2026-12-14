@@ -57,6 +57,36 @@ Expose securely outside your LAN with **Tailscale**, a reverse proxy (Caddy/Ngin
 
 ---
 
+## Option C: Self-Host on Android (Termux)
+
+The Rust server compiles and runs natively inside **Termux** (`server/` uses pure Rust + bundled SQLite — no OpenSSL, Tokio, or Cloudflare `workerd` runtime required):
+
+```bash
+pkg update && pkg install -y rust clang git
+git clone https://github.com/holo-collab/holo-sync.git
+cd holo-sync/server
+cargo build --release
+
+# Keep CPU awake in background and keep SQLite DB inside Termux $HOME (not /sdcard)
+termux-wake-lock
+SYNC_BIND=0.0.0.0:8787 SYNC_DB="$HOME/holo-sync.db" ./target/release/holo-sync-server
+```
+
+You can also cross-compile a standalone ARM64 binary from a Linux host with Android NDK (`./server/build-android.sh`) and run `dist/holo-sync-server-android-arm64` inside Termux `$HOME`.
+
+- **Storage rule:** Always put `SYNC_DB` in Termux `$HOME` (not `/sdcard`), because Android shared storage blocks SQLite WAL locking (`-shm`/`-wal`).
+- **Background & auto-start:** Disable Android battery optimization for Termux, use ports `>= 1024` (such as `8787`), and optionally add `~/.termux/boot/holo-sync.sh` with **Termux:Boot**:
+  ```bash
+  #!/data/data/com.termux/files/usr/bin/sh
+  termux-wake-lock
+  export SYNC_BIND=0.0.0.0:8787
+  export SYNC_DB="$HOME/holo-sync.db"
+  export SYNC_ALLOW_NEW_VAULTS=false
+  exec "$HOME/holo-sync/server/target/release/holo-sync-server" >> "$HOME/holo-sync.log" 2>&1
+  ```
+
+---
+
 ## Security & Quota Hardening
 - **Minimum 12-character passphrase:** Holo Manga requires >= 12 characters for your Sync Passphrase (Argon2id + XChaCha20-Poly1305).
 - **Rate limiting & size limits:** Both servers reject >8 MiB bodies cleanly (`413`) before allocating unbounded RAM and lock out IPs after 10 consecutive failed auth attempts in 60s (`429`).

@@ -1,4 +1,5 @@
 server/target/
+dist/
 worker/node_modules/
 .wrangler/
 *.db
