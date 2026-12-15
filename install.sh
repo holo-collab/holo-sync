@@ -528,7 +528,7 @@ PROG=/usr/bin/holo-sync-server
 
 start_service() {
 	config_load holo-sync
-	local enabled bind db low_ram allow_new_vaults max_vaults access_key
+	local enabled bind db low_ram max_body_kb max_snapshot_kb allow_new_vaults max_vaults access_key
 	local ts_enabled ts_hostname ts_port ts_auth_key ts_identity ts_control_url
 	local cf_token cf_quick cf_transport
 	config_get_bool enabled main enabled 1
@@ -536,6 +536,8 @@ start_service() {
 	config_get bind main bind "192.168.1.1:8787"
 	config_get db main db "/srv/holo-sync/holo-sync.db"
 	config_get_bool low_ram main low_ram 1
+	config_get max_body_kb main max_body_kb "8192"
+	config_get max_snapshot_kb main max_snapshot_kb "6144"
 	config_get_bool allow_new_vaults main allow_new_vaults 1
 	config_get max_vaults main max_vaults "2"
 	config_get access_key main access_key ""
@@ -555,6 +557,8 @@ start_service() {
 		"SYNC_BIND=$bind" \
 		"SYNC_DB=$db" \
 		"SYNC_LOW_RAM=$low_ram" \
+		"SYNC_MAX_BODY_KB=$max_body_kb" \
+		"SYNC_MAX_SNAPSHOT_KB=$max_snapshot_kb" \
 		"SYNC_ALLOW_NEW_VAULTS=$allow_new_vaults" \
 		"SYNC_MAX_VAULTS=$max_vaults" \
 		${access_key:+"SYNC_ACCESS_KEY=$access_key"} \
@@ -588,6 +592,8 @@ EOF
     uci set holo-sync.main.bind="$BIND_ADDR"
     uci set holo-sync.main.db="$DB_PATH"
     uci set holo-sync.main.low_ram='1'
+    uci set holo-sync.main.max_body_kb='8192'
+    uci set holo-sync.main.max_snapshot_kb='6144'
     uci set holo-sync.main.allow_new_vaults='1'
     uci set holo-sync.main.max_vaults="$MAX_VAULTS"
     uci set holo-sync.main.access_key="$ACCESS_KEY"
