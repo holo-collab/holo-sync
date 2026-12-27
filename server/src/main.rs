@@ -1,3 +1,5 @@
+mod s3;
+
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -43,6 +45,7 @@ pub struct AppState {
     low_ram: bool,
     max_body_bytes: usize,
     max_snapshot_chars: usize,
+    cache_s3: Option<Arc<s3::S3CacheConfig>>,
 }
 
 impl AppState {
@@ -57,6 +60,7 @@ impl AppState {
             low_ram: false,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_snapshot_chars: DEFAULT_MAX_SNAPSHOT_CHARS,
+            cache_s3: None,
         }
     }
 }
@@ -151,9 +155,28 @@ fn valid_vault_id(id: &str) -> bool {
     (16..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn valid_cache_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+enum CacheRoute<'a> {
+    Get(&'a str),
+    Upload(&'a str),
+    Invalid,
+}
+
+fn parse_cache_route(path: &str) -> Option<CacheRoute<'_>> {
+    let rest = path.strip_prefix("/v1/cache/")?;
+    if let Some(key) = rest.strip_suffix("/upload") {
+        return Some(if valid_cache_key(key) { CacheRoute::Upload(key) } else { CacheRoute::Invalid });
+    }
+    Some(if valid_cache_key(rest) { CacheRoute::Get(rest) } else { CacheRoute::Invalid })
+}
+
 pub struct ApiResponse {
     pub status: u16,
     pub body: Vec<u8>,
+    pub headers: Vec<(String, String)>,
 }
 
 fn hdr<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -167,6 +190,15 @@ fn api_json<T: Serialize>(status: u16, val: &T) -> ApiResponse {
     ApiResponse {
         status,
         body: serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec()),
+        headers: Vec::new(),
+    }
+}
+
+fn api_redirect(location: String) -> ApiResponse {
+    ApiResponse {
+        status: 307,
+        body: Vec::new(),
+        headers: vec![("Location".to_string(), location)],
     }
 }
 
@@ -182,10 +214,16 @@ fn tiny_headers(req: &Request) -> Vec<(String, String)> {
 }
 
 fn into_tiny_response(r: ApiResponse) -> Response<std::io::Cursor<Vec<u8>>> {
-    Response::from_data(r.body)
+    let mut resp = Response::from_data(r.body)
         .with_status_code(StatusCode(r.status))
         .with_header(Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap())
-        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+    for (k, v) in r.headers {
+        if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+            resp.add_header(h);
+        }
+    }
+    resp
 }
 
 pub fn open_db(path: &Path) -> rusqlite::Result<Connection> {
@@ -382,8 +420,72 @@ fn preflight_request(
     if method == "GET" && (path == "/v1/health" || path == "/") {
         return Preflight::Done(api_json(
             200,
-            &serde_json::json!({ "ok": true, "server": "holo-sync", "backend": "sqlite-rust", "version": 1 }),
+            &serde_json::json!({
+                "ok": true,
+                "server": "holo-sync",
+                "backend": "sqlite-rust",
+                "version": 1,
+                "cloud_cache": state.cache_s3.is_some(),
+            }),
         ));
+    }
+
+    if let Some(route) = parse_cache_route(path) {
+        let now = now_ms();
+        let ip = client_ip_from(headers, remote_ip);
+        let (vault_id, auth_hash) = match authorize_headers(headers, state, &ip, now) {
+            Ok(ok) => ok,
+            Err(resp) => return Preflight::Done(resp),
+        };
+        let vault_ok = {
+            let conn = state.db.lock().unwrap();
+            let stored: Option<String> = conn
+                .query_row(
+                    "SELECT auth_hash FROM vaults WHERE vault_id = ?1",
+                    params![vault_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            stored.is_some_and(|h| timing_safe_eq(&h, &auth_hash))
+        };
+        if !vault_ok {
+            record_auth_failure(state, &ip, now);
+            return Preflight::Done(api_err(401, "Wrong sync passphrase for this vault"));
+        }
+        clear_auth_failures(state, &ip);
+
+        let Some(s3) = state.cache_s3.as_deref() else {
+            return Preflight::Done(api_err(501, "Cloud cache is not configured on this server"));
+        };
+        let now_secs = (now / 1000).max(0) as u64;
+        return Preflight::Done(match (route, method) {
+            (CacheRoute::Invalid, _) => api_err(400, "Invalid cache key"),
+            (CacheRoute::Get(key), "GET") => {
+                let obj_key = format!("v1/{vault_id}/{key}.bin");
+                api_redirect(s3.presign("GET", &obj_key, now_secs))
+            }
+            (CacheRoute::Upload(key), "POST") => {
+                if let Some(size) = query_param(raw_url, "size").and_then(|s| s.parse::<usize>().ok()) {
+                    if size > s3.max_object_bytes {
+                        return Preflight::Done(api_err(413, "Cache object exceeds size limit"));
+                    }
+                }
+                let obj_key = format!("v1/{vault_id}/{key}.bin");
+                let url = s3.presign("PUT", &obj_key, now_secs);
+                api_json(
+                    200,
+                    &serde_json::json!({
+                        "mode": "presigned",
+                        "url": url,
+                        "expires_in": s3.presign_secs,
+                        "max_bytes": s3.max_object_bytes,
+                    }),
+                )
+            }
+            _ => api_err(405, "Method not allowed"),
+        });
     }
 
     if path != "/v1/sync" {
@@ -707,6 +809,14 @@ mod cf {
             http::header::CACHE_CONTROL,
             http::HeaderValue::from_static("no-store"),
         );
+        for (k, v) in r.headers {
+            if let (Ok(name), Ok(val)) = (
+                http::header::HeaderName::from_bytes(k.as_bytes()),
+                http::header::HeaderValue::from_str(&v),
+            ) {
+                headers.insert(name, val);
+            }
+        }
         CfResponse::new(status, headers, Body::from_bytes(r.body))
     }
 
@@ -903,6 +1013,7 @@ mod ts {
     fn reason_phrase(status: u16) -> &'static str {
         match status {
             200 => "OK",
+            307 => "Temporary Redirect",
             400 => "Bad Request",
             401 => "Unauthorized",
             403 => "Forbidden",
@@ -913,6 +1024,7 @@ mod ts {
             429 => "Too Many Requests",
             431 => "Request Header Fields Too Large",
             500 => "Internal Server Error",
+            501 => "Not Implemented",
             _ => "OK",
         }
     }
@@ -921,12 +1033,19 @@ mod ts {
         writer: &mut W,
         resp: ApiResponse,
     ) -> std::io::Result<()> {
-        let head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        let mut head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n",
             resp.status,
             reason_phrase(resp.status),
             resp.body.len()
         );
+        for (k, v) in &resp.headers {
+            head.push_str(k);
+            head.push_str(": ");
+            head.push_str(v);
+            head.push_str("\r\n");
+        }
+        head.push_str("\r\n");
         writer.write_all(head.as_bytes()).await?;
         writer.write_all(&resp.body).await?;
         writer.flush().await
@@ -1319,9 +1438,20 @@ fn main() {
     state.allow_new_vaults = allow_new_vaults;
     state.max_vaults = max_vaults;
     state.allowed_vaults = allowed_vaults;
+    let cache_s3 = match s3::S3CacheConfig::from_env() {
+        Ok(c) => c.map(Arc::new),
+        Err(e) => {
+            eprintln!("holo-sync invalid S3/R2 cache config: {e}");
+            std::process::exit(1);
+        }
+    };
     state.low_ram = low_ram;
     state.max_body_bytes = max_body_bytes;
     state.max_snapshot_chars = max_snapshot_chars;
+    if cache_s3.is_some() {
+        eprintln!("holo-sync cloud cache: S3/R2 presigned redirect enabled");
+    }
+    state.cache_s3 = cache_s3;
 
     let cf_token = std::env::var("SYNC_CF_TOKEN").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let cf_quick = env_bool("SYNC_CF_QUICK", false);
@@ -1770,5 +1900,101 @@ mod tests {
             "POST /v1/sync HTTP/1.1\r\nHost: ts\r\nX-Holo-Access: gate-secret\r\nX-Holo-Vault: {vault}\r\nAuthorization: {auth}\r\nTransfer-Encoding: chunked\r\n\r\n{over_chunk}"
         ).into_bytes());
         assert_eq!(c_over, 413);
+    }
+
+    #[test]
+    fn cloud_cache_presigned_endpoints_enforce_vault_auth_and_size() {
+        let conn = open_db_in_memory().unwrap();
+        let mut state = AppState::new(conn, None);
+        let s3 = s3::S3CacheConfig::new(
+            "https://acct.r2.cloudflarestorage.com",
+            "holo-cache",
+            "auto",
+            "AKIAEXAMPLE",
+            "SECRETEXAMPLE",
+            1024 * 1024,
+            60,
+        )
+        .unwrap();
+        state.cache_s3 = Some(Arc::new(s3));
+
+        // 1. Health advertises cloud_cache: true
+        let h = match preflight_request("GET", "/v1/health", &[], None, Some("127.0.0.1"), &state) {
+            Preflight::Done(r) => r,
+            _ => panic!("expected Done"),
+        };
+        assert_eq!(h.status, 200);
+        let h_str = String::from_utf8(h.body).unwrap();
+        assert!(h_str.contains("\"cloud_cache\":true"), "health: {h_str}");
+
+        let vault = "0123456789abcdef0123456789abcdef";
+        let auth = "Bearer valid-vault-token-1234567890";
+        let key = "a".repeat(64);
+        let hdrs = vec![
+            ("X-Holo-Vault".to_string(), vault.to_string()),
+            ("Authorization".to_string(), auth.to_string()),
+        ];
+
+        // 2. Uninitialized vault rejected with 401
+        let uninit = match preflight_request("GET", &format!("/v1/cache/{key}"), &hdrs, None, Some("127.0.0.1"), &state) {
+            Preflight::Done(r) => r,
+            _ => panic!("expected Done"),
+        };
+        assert_eq!(uninit.status, 401);
+
+        // Initialize vault via normal sync POST
+        let body = br#"{"device_id":"d1","since":0,"deltas":[]}"#.to_vec();
+        let init_resp = finish_post_sync(
+            vault.to_string(),
+            sha256_hex("valid-vault-token-1234567890"),
+            "127.0.0.1".to_string(),
+            body,
+            &state,
+        );
+        assert_eq!(init_resp.status, 200);
+
+        // 3. Invalid cache key rejected with 400
+        let bad_key = match preflight_request("GET", "/v1/cache/not-a-hex-key", &hdrs, None, Some("127.0.0.1"), &state) {
+            Preflight::Done(r) => r,
+            _ => panic!("expected Done"),
+        };
+        assert_eq!(bad_key.status, 400);
+
+        // 4. Valid GET returns 307 redirect to presigned R2 URL
+        let get_r = match preflight_request("GET", &format!("/v1/cache/{key}"), &hdrs, None, Some("127.0.0.1"), &state) {
+            Preflight::Done(r) => r,
+            _ => panic!("expected Done"),
+        };
+        assert_eq!(get_r.status, 307);
+        let loc = get_r.headers.iter().find(|(k, _)| k == "Location").map(|(_, v)| v.as_str()).unwrap();
+        assert!(loc.starts_with(&format!("https://acct.r2.cloudflarestorage.com/holo-cache/v1/{vault}/{key}.bin?")));
+        assert!(loc.contains("X-Amz-Signature="));
+
+        // 5. Valid POST upload returns presigned PUT JSON; oversize returns 413
+        let up_r = match preflight_request("POST", &format!("/v1/cache/{key}/upload?size=1024"), &hdrs, None, Some("127.0.0.1"), &state) {
+            Preflight::Done(r) => r,
+            _ => panic!("expected Done"),
+        };
+        assert_eq!(up_r.status, 200);
+        let up_v: serde_json::Value = serde_json::from_slice(&up_r.body).unwrap();
+        assert_eq!(up_v["mode"], "presigned");
+        assert!(up_v["url"].as_str().unwrap().contains("X-Amz-Signature="));
+
+        let big_r = match preflight_request("POST", &format!("/v1/cache/{key}/upload?size=99999999"), &hdrs, None, Some("127.0.0.1"), &state) {
+            Preflight::Done(r) => r,
+            _ => panic!("expected Done"),
+        };
+        assert_eq!(big_r.status, 413);
+
+        // 6. Wrong passphrase rejected with 401
+        let wrong_hdrs = vec![
+            ("X-Holo-Vault".to_string(), vault.to_string()),
+            ("Authorization".to_string(), "Bearer wrong-token-00000000000000".to_string()),
+        ];
+        let bad_auth = match preflight_request("GET", &format!("/v1/cache/{key}"), &wrong_hdrs, None, Some("127.0.0.1"), &state) {
+            Preflight::Done(r) => r,
+            _ => panic!("expected Done"),
+        };
+        assert_eq!(bad_auth.status, 401);
     }
 }

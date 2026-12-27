@@ -12,6 +12,7 @@ start_service() {
 	local enabled bind db low_ram max_body_kb max_snapshot_kb allow_new_vaults max_vaults access_key
 	local ts_enabled ts_hostname ts_port ts_auth_key ts_identity ts_control_url
 	local cf_token cf_quick cf_transport
+	local cache_s3_endpoint cache_s3_bucket cache_s3_region cache_s3_access_key cache_s3_secret_key cache_max_mb
 	config_get_bool enabled main enabled 1
 	[ "$enabled" -eq 1 ] || return 0
 
@@ -32,6 +33,12 @@ start_service() {
 	config_get cf_token main cf_token ""
 	config_get_bool cf_quick main cf_quick 0
 	config_get cf_transport main cf_transport "auto"
+	config_get cache_s3_endpoint main cache_s3_endpoint ""
+	config_get cache_s3_bucket main cache_s3_bucket ""
+	config_get cache_s3_region main cache_s3_region "auto"
+	config_get cache_s3_access_key main cache_s3_access_key ""
+	config_get cache_s3_secret_key main cache_s3_secret_key ""
+	config_get cache_max_mb main cache_max_mb "16"
 
 	mkdir -p "$(dirname "$db")"
 
@@ -54,7 +61,13 @@ start_service() {
 		${ts_control_url:+"SYNC_TS_CONTROL_URL=$ts_control_url"} \
 		${cf_token:+"SYNC_CF_TOKEN=$cf_token"} \
 		$([ "$cf_quick" -eq 1 ] && echo "SYNC_CF_QUICK=true") \
-		${cf_transport:+"SYNC_CF_TRANSPORT=$cf_transport"}
+		${cf_transport:+"SYNC_CF_TRANSPORT=$cf_transport"} \
+		${cache_s3_endpoint:+"SYNC_CACHE_S3_ENDPOINT=$cache_s3_endpoint"} \
+		${cache_s3_bucket:+"SYNC_CACHE_S3_BUCKET=$cache_s3_bucket"} \
+		${cache_s3_region:+"SYNC_CACHE_S3_REGION=$cache_s3_region"} \
+		${cache_s3_access_key:+"SYNC_CACHE_S3_ACCESS_KEY=$cache_s3_access_key"} \
+		${cache_s3_secret_key:+"SYNC_CACHE_S3_SECRET_KEY=$cache_s3_secret_key"} \
+		${cache_max_mb:+"SYNC_CACHE_MAX_MB=$cache_max_mb"}
 	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 1
 	procd_set_param stderr 1

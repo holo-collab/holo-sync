@@ -13,7 +13,7 @@ function makeD1Mock() {
     if (q.startsWith("SELECT COUNT(*) AS n FROM vaults")) {
       return { n: vaults.size };
     }
-    if (q.startsWith("SELECT auth_hash, head_seq FROM vaults WHERE vault_id")) {
+    if (q.startsWith("SELECT auth_hash, head_seq FROM vaults WHERE vault_id") || q.startsWith("SELECT auth_hash FROM vaults WHERE vault_id")) {
       const v = vaults.get(args[0]) || null;
       return mode === "first" ? v : { results: v ? [v] : [] };
     }
@@ -331,4 +331,76 @@ test("attacker with valid SYNC_ACCESS_KEY cannot steal, corrupt, flood vaults, o
     }
   }
   assert.equal(saw429, true);
+});
+
+test("R2 cloud cache endpoints store, fetch, and enforce vault auth", async () => {
+  const r2Store = new Map();
+  const mockR2 = {
+    async get(key) {
+      const buf = r2Store.get(key);
+      if (!buf) return null;
+      return { body: buf };
+    },
+    async put(key, val) {
+      r2Store.set(key, new Uint8Array(val));
+    },
+  };
+  const env = { DB: makeD1Mock(), CACHE_BUCKET: mockR2 };
+
+  // Health reports cloud_cache: true
+  const h = await worker.fetch(new Request("https://sync.example/v1/health"), env);
+  assert.equal(h.status, 200);
+  const hj = await h.json();
+  assert.equal(hj.cloud_cache, true);
+
+  const vault = "abcdef0123456789abcdef0123456789";
+  const hdrs = {
+    "x-holo-vault": vault,
+    authorization: "Bearer secret-cache-token-123456",
+  };
+  const key = "f".repeat(64);
+
+  // Initialize vault
+  const init = await worker.fetch(
+    new Request("https://sync.example/v1/sync", {
+      method: "POST",
+      headers: { ...hdrs, "content-type": "application/json" },
+      body: JSON.stringify({ device_id: "phone", since: 0, deltas: [] }),
+    }),
+    env
+  );
+  assert.equal(init.status, 200);
+
+  // Miss returns 404
+  const miss = await worker.fetch(new Request(`https://sync.example/v1/cache/${key}`, { headers: hdrs }), env);
+  assert.equal(miss.status, 404);
+
+  // Upload handshake returns mode: direct
+  const up = await worker.fetch(
+    new Request(`https://sync.example/v1/cache/${key}/upload?size=5`, { method: "POST", headers: hdrs }),
+    env
+  );
+  assert.equal(up.status, 200);
+  assert.equal((await up.json()).mode, "direct");
+
+  // PUT stores ciphertext, GET returns identical bytes
+  const payload = new Uint8Array([0x48, 0x43, 0x43, 0x31, 0x99]);
+  const put = await worker.fetch(
+    new Request(`https://sync.example/v1/cache/${key}`, { method: "PUT", headers: hdrs, body: payload }),
+    env
+  );
+  assert.equal(put.status, 204);
+
+  const hit = await worker.fetch(new Request(`https://sync.example/v1/cache/${key}`, { headers: hdrs }), env);
+  assert.equal(hit.status, 200);
+  assert.deepEqual(new Uint8Array(await hit.arrayBuffer()), payload);
+
+  // Wrong passphrase cannot read cached blob
+  const steal = await worker.fetch(
+    new Request(`https://sync.example/v1/cache/${key}`, {
+      headers: { "x-holo-vault": vault, authorization: "Bearer attacker-wrong-token-123" },
+    }),
+    env
+  );
+  assert.equal(steal.status, 401);
 });

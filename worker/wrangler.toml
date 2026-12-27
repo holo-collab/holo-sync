@@ -11,6 +11,12 @@ binding = "DB"
 database_name = "holo-sync"
 database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 
+# Optional: enable E2EE R2 cloud cache (`/v1/cache/<key>`) by creating a free R2 bucket:
+#   npx wrangler r2 bucket create holo-sync-cache
+# [[r2_buckets]]
+# binding = "CACHE_BUCKET"
+# bucket_name = "holo-sync-cache"
+#
 # Optional: restrict your worker so only people with your access key can reach it:
 #   npx wrangler secret put SYNC_ACCESS_KEY
 #

@@ -6,6 +6,7 @@
  */
 
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
+const MAX_CACHE_OBJECT_BYTES = 16 * 1024 * 1024;
 const MAX_SNAPSHOT_CHARS = 4_000_000;
 const MAX_DELTA_CHARS = 512_000;
 const MAX_DELTAS_PER_BATCH = 200;
@@ -48,6 +49,20 @@ function timingSafeEqualStr(a, b) {
 
 function validVaultId(id) {
   return typeof id === "string" && /^[a-f0-9]{16,64}$/i.test(id);
+}
+
+function validCacheKey(key) {
+  return typeof key === "string" && /^[a-f0-9]{64}$/.test(key);
+}
+
+function parseCachePath(path) {
+  if (!path.startsWith("/v1/cache/")) return null;
+  const rest = path.slice("/v1/cache/".length);
+  if (rest.endsWith("/upload")) {
+    const key = rest.slice(0, -"/upload".length);
+    return validCacheKey(key) ? { key, upload: true } : { invalid: true };
+  }
+  return validCacheKey(rest) ? { key: rest, upload: false } : { invalid: true };
 }
 
 function clientIp(request) {
@@ -179,7 +194,86 @@ export default {
     const path = url.pathname.replace(/\/+$/, "") || "/";
 
     if (request.method === "GET" && (path === "/v1/health" || path === "/")) {
-      return json({ ok: true, server: "holo-sync", backend: "cloudflare-d1", version: 1 });
+      return json({
+        ok: true,
+        server: "holo-sync",
+        backend: "cloudflare-d1",
+        version: 1,
+        cloud_cache: Boolean(env.CACHE_BUCKET),
+      });
+    }
+
+    const cacheReq = parseCachePath(path);
+    if (cacheReq) {
+      if (cacheReq.invalid) {
+        return err("Invalid cache key", 400);
+      }
+      const nowMs = Date.now();
+      const ip = clientIp(request);
+      const auth = await authorize(request, env, ip, nowMs);
+      if (auth.error) return auth.error;
+      const { vaultId, authHash } = auth;
+      const vault = await env.DB
+        .prepare("SELECT auth_hash FROM vaults WHERE vault_id = ?1")
+        .bind(vaultId)
+        .first();
+      if (!vault || !timingSafeEqualStr(vault.auth_hash, authHash)) {
+        recordAuthFailure(ip, nowMs);
+        return err("Wrong sync passphrase for this vault", 401);
+      }
+      clearAuthFailures(ip);
+
+      const bucket = env.CACHE_BUCKET;
+      if (!bucket) {
+        return err("Cloud cache is not configured on this server", 501);
+      }
+      const r2Key = `v1/${vaultId}/${cacheReq.key}.bin`;
+
+      if (!cacheReq.upload && request.method === "GET") {
+        const obj = await bucket.get(r2Key);
+        if (!obj) {
+          return err("Not found", 404);
+        }
+        return new Response(obj.body, {
+          status: 200,
+          headers: {
+            "content-type": "application/octet-stream",
+            "cache-control": "private, max-age=3600",
+          },
+        });
+      }
+
+      if (cacheReq.upload && request.method === "POST") {
+        const sizeParam = Number.parseInt(url.searchParams.get("size") || "0", 10);
+        if (Number.isFinite(sizeParam) && sizeParam > MAX_CACHE_OBJECT_BYTES) {
+          return err("Cache object exceeds size limit", 413);
+        }
+        return json({
+          mode: "direct",
+          url: `/v1/cache/${cacheReq.key}`,
+          max_bytes: MAX_CACHE_OBJECT_BYTES,
+        });
+      }
+
+      if (!cacheReq.upload && request.method === "PUT") {
+        const contentLen = Number.parseInt(request.headers.get("content-length") || "0", 10);
+        if (Number.isFinite(contentLen) && contentLen > MAX_CACHE_OBJECT_BYTES) {
+          return err("Cache object exceeds size limit", 413);
+        }
+        const raw = await request.arrayBuffer();
+        if (raw.byteLength === 0) {
+          return err("Empty cache payload", 400);
+        }
+        if (raw.byteLength > MAX_CACHE_OBJECT_BYTES) {
+          return err("Cache object exceeds size limit", 413);
+        }
+        await bucket.put(r2Key, raw, {
+          httpMetadata: { contentType: "application/octet-stream" },
+        });
+        return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+      }
+
+      return err("Method not allowed", 405);
     }
 
     if (path !== "/v1/sync") {
