@@ -404,3 +404,118 @@ test("R2 cloud cache endpoints store, fetch, and enforce vault auth", async () =
   );
   assert.equal(steal.status, 401);
 });
+
+test("Worker tee-fetch fetches upstream, encrypts HCC2 AES-GCM into R2, and serves HIT on repeat", async () => {
+  const r2Store = new Map();
+  const mockR2 = {
+    async get(key) {
+      const buf = r2Store.get(key);
+      if (!buf) return null;
+      return { body: buf };
+    },
+    async put(key, val) {
+      r2Store.set(key, new Uint8Array(val));
+    },
+  };
+  const env = { DB: makeD1Mock(), CACHE_BUCKET: mockR2 };
+  const vault = "11223344556677889900aabbccddeeff";
+  const cacheKeyHex = "42".repeat(32);
+  const hdrs = {
+    "x-holo-vault": vault,
+    authorization: "Bearer tee-fetch-token-0123456789",
+    "x-holo-cache-key": cacheKeyHex,
+    "content-type": "application/json",
+  };
+  const key = "e".repeat(64);
+
+  // Initialize vault
+  const init = await worker.fetch(
+    new Request("https://sync.example/v1/sync", {
+      method: "POST",
+      headers: { "x-holo-vault": vault, authorization: hdrs.authorization, "content-type": "application/json" },
+      body: JSON.stringify({ device_id: "phone", since: 0, deltas: [] }),
+    }),
+    env
+  );
+  assert.equal(init.status, 200);
+
+  // SSRF to localhost/private IP rejected with 400
+  const ssrf = await worker.fetch(
+    new Request(`https://sync.example/v1/cache/${key}/fetch`, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({ url: "http://192.168.1.1/admin.jpg", headers: [] }),
+    }),
+    env
+  );
+  assert.equal(ssrf.status, 400);
+
+  // Mock global fetch for upstream JPEG
+  const fakeJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xaa, 0xbb]);
+  let upstreamCalls = 0;
+  let sawSecretHeader = false;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    upstreamCalls += 1;
+    const h = opts?.headers;
+    if (h?.get("authorization") || h?.get("x-holo-vault") || h?.get("x-holo-cache-key")) {
+      sawSecretHeader = true;
+    }
+    return new Response(fakeJpeg, { status: 200, headers: { "content-type": "image/jpeg" } });
+  };
+  const bgPromises = [];
+  const ctx = { waitUntil: (p) => bgPromises.push(p) };
+  try {
+    // 1. First request = MISS -> fetches upstream once, returns HCC2 ciphertext, stores to R2 via waitUntil
+    const r1 = await worker.fetch(
+      new Request(`https://sync.example/v1/cache/${key}/fetch`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({ url: "https://cdn.example.com/page1.jpg", headers: [["Referer", "https://example.com/"]] }),
+      }),
+      env,
+      ctx
+    );
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get("x-holo-cache"), "MISS");
+    assert.equal(upstreamCalls, 1);
+    assert.equal(sawSecretHeader, false);
+    const enc1 = new Uint8Array(await r1.arrayBuffer());
+    assert.equal(new TextDecoder().decode(enc1.slice(0, 4)), "HCC2");
+    await Promise.all(bgPromises);
+
+    // Verify stored R2 object is encrypted (does NOT start with JPEG magic FF D8 FF)
+    const stored = r2Store.get(`v1/${vault}/${key}.bin`);
+    assert.ok(stored && stored.byteLength === enc1.byteLength);
+    assert.notEqual(stored[0], 0xff);
+
+    // Decrypt using WebCrypto AES-256-GCM to verify exact plaintext roundtrip
+    const rawKey = new Uint8Array(32).fill(0x42);
+    const ck = await crypto.subtle.importKey("raw", rawKey, { name: "AES-GCM" }, false, ["decrypt"]);
+    const decrypted = new Uint8Array(
+      await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: stored.slice(4, 16), additionalData: new TextEncoder().encode(`HOLO-CACHE-V2:${key}`) },
+        ck,
+        stored.slice(16)
+      )
+    );
+    assert.deepEqual(decrypted, fakeJpeg);
+
+    // 2. Second request = HIT -> served directly from R2 with ZERO upstream calls!
+    const r2 = await worker.fetch(
+      new Request(`https://sync.example/v1/cache/${key}/fetch`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({ url: "https://cdn.example.com/page1.jpg", headers: [] }),
+      }),
+      env,
+      ctx
+    );
+    assert.equal(r2.status, 200);
+    assert.equal(r2.headers.get("x-holo-cache"), "HIT");
+    assert.equal(upstreamCalls, 1);
+    assert.deepEqual(new Uint8Array(await r2.arrayBuffer()), stored);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

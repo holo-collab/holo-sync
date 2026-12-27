@@ -60,9 +60,102 @@ function parseCachePath(path) {
   const rest = path.slice("/v1/cache/".length);
   if (rest.endsWith("/upload")) {
     const key = rest.slice(0, -"/upload".length);
-    return validCacheKey(key) ? { key, upload: true } : { invalid: true };
+    return validCacheKey(key) ? { key, action: "upload" } : { invalid: true };
   }
-  return validCacheKey(rest) ? { key: rest, upload: false } : { invalid: true };
+  if (rest.endsWith("/fetch")) {
+    const key = rest.slice(0, -"/fetch".length);
+    return validCacheKey(key) ? { key, action: "fetch" } : { invalid: true };
+  }
+  return validCacheKey(rest) ? { key: rest, action: "object" } : { invalid: true };
+}
+
+function parseHex32(hex) {
+  if (typeof hex !== "string" || !/^[a-f0-9]{64}$/i.test(hex)) return null;
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function isSafeUpstreamUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || rawUrl.length === 0 || rawUrl.length > 4096) return false;
+  let u;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "https:" && u.protocol !== "http:") return false;
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host || host === "localhost" || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".localhost")) {
+    return false;
+  }
+  // Reject IPv4 private/loopback/link-local/CGNAT ranges
+  const m4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (m4) {
+    const [a, b] = [Number(m4[1]), Number(m4[2])];
+    if (a === 0 || a === 10 || a === 127) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false;
+  }
+  // Reject IPv6 loopback, link-local, unique-local, and IPv4-mapped addresses
+  if (host.includes(":")) {
+    if (host === "::1" || host === "::" || host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd") || host.includes(".")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function looksLikeImage(bytes) {
+  if (!bytes || bytes.byteLength < 12) return false;
+  // JPEG
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return true;
+  // PNG
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return true;
+  // GIF87a / GIF89a
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return true;
+  // RIFF....WEBP
+  if (
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) return true;
+  // BMP
+  if (bytes[0] === 0x42 && bytes[1] === 0x4d) return true;
+  // ISO BMFF (AVIF / HEIC / HEIF): ....ftyp
+  if (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) return true;
+  return false;
+}
+
+const ALLOWED_UPSTREAM_HEADERS = new Set([
+  "referer",
+  "user-agent",
+  "cookie",
+  "accept",
+  "accept-language",
+  "origin",
+  "sec-fetch-dest",
+  "sec-fetch-mode",
+  "sec-fetch-site",
+]);
+
+async function sealHcc2(rawKeyBytes, objectKey, plaintext) {
+  const cryptoKey = await crypto.subtle.importKey("raw", rawKeyBytes, { name: "AES-GCM" }, false, ["encrypt"]);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aad = new TextEncoder().encode(`HOLO-CACHE-V2:${objectKey}`);
+  const ctBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, cryptoKey, plaintext);
+  const ct = new Uint8Array(ctBuf);
+  const out = new Uint8Array(4 + 12 + ct.byteLength);
+  out[0] = 0x48; // 'H'
+  out[1] = 0x43; // 'C'
+  out[2] = 0x43; // 'C'
+  out[3] = 0x32; // '2'
+  out.set(iv, 4);
+  out.set(ct, 16);
+  return out;
 }
 
 function clientIp(request) {
@@ -189,7 +282,7 @@ async function loadSnapshotAndDeltas(db, vaultId, sinceSeq, deviceIdFilter = nul
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
 
@@ -229,7 +322,7 @@ export default {
       }
       const r2Key = `v1/${vaultId}/${cacheReq.key}.bin`;
 
-      if (!cacheReq.upload && request.method === "GET") {
+      if (cacheReq.action === "object" && request.method === "GET") {
         const obj = await bucket.get(r2Key);
         if (!obj) {
           return err("Not found", 404);
@@ -238,12 +331,116 @@ export default {
           status: 200,
           headers: {
             "content-type": "application/octet-stream",
+            "x-holo-cache": "HIT",
             "cache-control": "private, max-age=3600",
           },
         });
       }
 
-      if (cacheReq.upload && request.method === "POST") {
+      if (cacheReq.action === "fetch" && request.method === "POST") {
+        // 1. Check R2 cache first — single roundtrip HIT!
+        const cached = await bucket.get(r2Key);
+        if (cached) {
+          return new Response(cached.body, {
+            status: 200,
+            headers: {
+              "content-type": "application/octet-stream",
+              "x-holo-cache": "HIT",
+              "cache-control": "private, max-age=3600",
+            },
+          });
+        }
+
+        // 2. Cache MISS — validate key + upstream URL, fetch upstream, encrypt HCC2 in RAM,
+        //    save to R2 in background via ctx.waitUntil, and return encrypted blob to client.
+        const rawCacheKey = parseHex32((request.headers.get("x-holo-cache-key") || "").trim());
+        if (!rawCacheKey) {
+          return err("Missing or invalid X-Holo-Cache-Key header", 400);
+        }
+        let body;
+        try {
+          body = await request.json();
+        } catch {
+          return err("Invalid JSON body", 400);
+        }
+        if (!isSafeUpstreamUrl(body?.url)) {
+          return err("Invalid or disallowed upstream URL", 400);
+        }
+
+        const fwdHeaders = new Headers();
+        if (Array.isArray(body.headers)) {
+          for (const pair of body.headers) {
+            if (!Array.isArray(pair) || pair.length < 2) continue;
+            const name = String(pair[0] || "").trim().toLowerCase();
+            const val = String(pair[1] || "").trim();
+            if (ALLOWED_UPSTREAM_HEADERS.has(name) && val.length > 0 && val.length <= 4096) {
+              fwdHeaders.set(name, val);
+            }
+          }
+        }
+        if (!fwdHeaders.has("user-agent")) {
+          fwdHeaders.set(
+            "user-agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          );
+        }
+
+        let upstream;
+        try {
+          upstream = await fetch(body.url, { method: "GET", headers: fwdHeaders, redirect: "follow" });
+        } catch {
+          return new Response(JSON.stringify({ error: "Upstream fetch failed" }), {
+            status: 502,
+            headers: { "content-type": "application/json", "x-holo-cache": "UPSTREAM-FAIL", "cache-control": "no-store" },
+          });
+        }
+        if (!upstream.ok) {
+          return new Response(JSON.stringify({ error: `Upstream HTTP ${upstream.status}` }), {
+            status: 502,
+            headers: { "content-type": "application/json", "x-holo-cache": "UPSTREAM-FAIL", "cache-control": "no-store" },
+          });
+        }
+        const ct = (upstream.headers.get("content-type") || "").toLowerCase();
+        if (ct.includes("text/html") || ct.includes("application/xhtml")) {
+          return new Response(JSON.stringify({ error: "Upstream returned HTML challenge" }), {
+            status: 502,
+            headers: { "content-type": "application/json", "x-holo-cache": "UPSTREAM-FAIL", "cache-control": "no-store" },
+          });
+        }
+        const cl = Number.parseInt(upstream.headers.get("content-length") || "0", 10);
+        if (Number.isFinite(cl) && cl > MAX_CACHE_OBJECT_BYTES) {
+          return err("Upstream image exceeds size limit", 413);
+        }
+        const plainBuf = await upstream.arrayBuffer();
+        const plain = new Uint8Array(plainBuf);
+        if (plain.byteLength > MAX_CACHE_OBJECT_BYTES || !looksLikeImage(plain)) {
+          return new Response(JSON.stringify({ error: "Upstream body is not a valid image" }), {
+            status: 502,
+            headers: { "content-type": "application/json", "x-holo-cache": "UPSTREAM-FAIL", "cache-control": "no-store" },
+          });
+        }
+
+        const encrypted = await sealHcc2(rawCacheKey, cacheReq.key, plain);
+        const putPromise = bucket
+          .put(r2Key, encrypted, { httpMetadata: { contentType: "application/octet-stream" } })
+          .catch(() => {});
+        if (ctx && typeof ctx.waitUntil === "function") {
+          ctx.waitUntil(putPromise);
+        } else {
+          await putPromise;
+        }
+
+        return new Response(encrypted, {
+          status: 200,
+          headers: {
+            "content-type": "application/octet-stream",
+            "x-holo-cache": "MISS",
+            "cache-control": "no-store",
+          },
+        });
+      }
+
+      if (cacheReq.action === "upload" && request.method === "POST") {
         const sizeParam = Number.parseInt(url.searchParams.get("size") || "0", 10);
         if (Number.isFinite(sizeParam) && sizeParam > MAX_CACHE_OBJECT_BYTES) {
           return err("Cache object exceeds size limit", 413);
@@ -255,7 +452,7 @@ export default {
         });
       }
 
-      if (!cacheReq.upload && request.method === "PUT") {
+      if (cacheReq.action === "object" && request.method === "PUT") {
         const contentLen = Number.parseInt(request.headers.get("content-length") || "0", 10);
         if (Number.isFinite(contentLen) && contentLen > MAX_CACHE_OBJECT_BYTES) {
           return err("Cache object exceeds size limit", 413);

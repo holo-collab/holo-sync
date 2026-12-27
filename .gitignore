@@ -1,6 +1,7 @@
 server/target/
 dist/
 worker/node_modules/
+worker/wrangler.local.toml
 .wrangler/
 *.db
 *.db-*
