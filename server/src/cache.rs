@@ -7,7 +7,6 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -58,7 +57,7 @@ pub struct DiskCache {
     pub dir: PathBuf,
     pub max_bytes: u64,
     pub max_object_bytes: usize,
-    used_bytes: AtomicU64,
+    used_bytes: Mutex<u64>,
     evict_lock: Mutex<()>,
 }
 
@@ -345,7 +344,7 @@ impl CacheService {
                 if got != data {
                     return Err("disk probe readback mismatch".into());
                 }
-                let used_mb = disk.used_bytes.load(Ordering::Relaxed) / (1024 * 1024);
+                let used_mb = *disk.used_bytes.lock().unwrap_or_else(|e| e.into_inner()) / (1024 * 1024);
                 let cap_mb = disk.max_bytes / (1024 * 1024);
                 Ok(format!(
                     "Local disk ready ({}, {used_mb}/{cap_mb} MB used)",
@@ -400,7 +399,7 @@ impl DiskCache {
             dir,
             max_bytes,
             max_object_bytes,
-            used_bytes: AtomicU64::new(used),
+            used_bytes: Mutex::new(used),
             evict_lock: Mutex::new(()),
         })
     }
@@ -438,13 +437,16 @@ impl DiskCache {
         fs::write(&tmp, blob).map_err(|e| e.to_string())?;
         fs::rename(&tmp, &p).map_err(|e| e.to_string())?;
         let new_len = blob.len() as u64;
-        if new_len >= old_len {
-            self.used_bytes.fetch_add(new_len - old_len, Ordering::Relaxed);
-        } else {
-            let cur = self.used_bytes.load(Ordering::Relaxed);
-            self.used_bytes.store(cur.saturating_sub(old_len - new_len), Ordering::Relaxed);
-        }
-        if self.max_bytes > 0 && self.used_bytes.load(Ordering::Relaxed) > self.max_bytes {
+        let cur_used = {
+            let mut used = self.used_bytes.lock().unwrap_or_else(|e| e.into_inner());
+            if new_len >= old_len {
+                *used = used.saturating_add(new_len - old_len);
+            } else {
+                *used = used.saturating_sub(old_len - new_len);
+            }
+            *used
+        };
+        if self.max_bytes > 0 && cur_used > self.max_bytes {
             self.evict_lru();
         }
         Ok(())
@@ -459,7 +461,7 @@ impl DiskCache {
         collect_bin_files(&self.dir, &mut files);
         let mut total: u64 = files.iter().map(|(_, sz, _)| *sz).sum();
         if total <= self.max_bytes {
-            self.used_bytes.store(total, Ordering::Relaxed);
+            *self.used_bytes.lock().unwrap_or_else(|e| e.into_inner()) = total;
             return;
         }
         files.sort_by_key(|(_, _, mt)| *mt);
@@ -471,7 +473,7 @@ impl DiskCache {
                 total = total.saturating_sub(sz);
             }
         }
-        self.used_bytes.store(total, Ordering::Relaxed);
+        *self.used_bytes.lock().unwrap_or_else(|e| e.into_inner()) = total;
     }
 }
 
