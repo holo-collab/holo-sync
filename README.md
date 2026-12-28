@@ -7,14 +7,16 @@ Syncs your **library, reading/watching progress, history, categories, extension 
 - **Optional:** Holo Manga works completely offline/standalone without configuring sync.
 - **Zero-knowledge E2EE:** Every delta and snapshot is compressed and encrypted (`XChaCha20-Poly1305` + `Argon2id`) on the client before upload. The server only ever stores opaque base64 ciphertext.
 - **Two identical backends sharing one HTTP v1 protocol:**
-  1. **Cloudflare Free Tier (`worker/`)**: Cloudflare Worker + D1 SQLite (5M reads / 100k writes per day free).
-  2. **Home Self-Hosted (`server/`)**: Single lightweight Rust binary (`tiny_http` + bundled SQLite) or Docker container, with optional embedded Tailscale or Cloudflare Tunnel.
+  1. **Cloudflare Free Tier (`worker/`)**: Cloudflare Worker + D1 SQLite (5M reads / 100k writes per day free) + optional **R2** zero-upload `HCC2` (`AES-256-GCM`) media cache.
+  2. **Home Self-Hosted (`server/`)**: Single **unified** Rust binary (`tiny_http` + bundled SQLite) with **both Tailscale and Cloudflare Tunnel built in** on Linux, macOS, and Android (plus small per-variant binaries for OpenWrt `mipsel_24kc`), or Docker container.
+
+> **Looking for 24/7 library updates, auto-downloads, `.tachibk` backups, HLS video caching, or one-click PC hosting?** Use **[Holo Server](https://github.com/holo-collab/holo-manga/blob/master/docs/holo-server.md)** (built right into Holo Desktop or standalone headless binary).
 
 ---
 
 ## Quick Interactive Install (OpenWrt, Termux, Linux, macOS)
 
-Run one command on the device where you want to host `holo-sync`. It detects your OS/architecture, lets you pick **LAN-only (`1.9M`)**, **Private Tailscale (`3.9M`)**, or **Cloudflare Tunnel (`3.8M`)**, configures the background service, and prints your exact first-time setup URL & keys:
+Run one command on the device where you want to host `holo-sync`. The 3-step guided wizard preserves existing config/DB/keys on re-runs, downloads the unified binary on non-OpenWrt hosts (or small per-variant binaries on OpenWrt `mipsel_24kc`), lets you pick **Cache mode** (`None`, `Local Disk`, or `S3 / R2`), **Remote access** (LAN-only, Tailscale, or Cloudflare Tunnel), sets up the background service, runs `--check`, and prints a scannable **Setup QR**:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/holo-collab/holo-sync/main/install.sh | sh
@@ -26,22 +28,40 @@ curl -fsSL https://raw.githubusercontent.com/holo-collab/holo-sync/main/install.
 wget -qO- https://raw.githubusercontent.com/holo-collab/holo-sync/main/install.sh | sh
 ```
 
+To reconfigure an existing install (preserving your DB and access key), verify health, or reprint your Setup QR:
+
+```sh
+holo-sync-server --setup --env /path/to/holo-sync.env
+holo-sync-server --check
+holo-sync-server --qr
+```
+
 To remove the installed binary and service later (keeping your database file safe):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/holo-collab/holo-sync/main/install.sh | sh -s -- --uninstall
 ```
 
-### First-Time Setup in Holo Manga
-Once the installer finishes, open **Holo Manga -> More -> Sync** on your devices:
-1. **Server URL:** Paste the URL printed by the installer (`http://192.168.1.1:8787`, `http://100.x.y.z:8787`, or `https://...`).
-2. **Access Key (if enabled):** Paste the Access Key printed by the installer (stops strangers from creating vaults on your server).
-3. **Sync Passphrase (`>= 12` chars):** Create your own passphrase on your **first device**. Your passphrase derives **both** your vault identifier and your E2EE encryption key — enter the **exact same passphrase** on your other phones/desktops to share or restore the same library & history.
+### First-Time Setup in Holo Manga (`Sync & cache`)
+Once setup finishes, open **Holo Manga -> More -> Settings -> Data and storage -> Sync & cache** on your devices:
+1. **Scan setup QR** (phone) or **Paste** setup link (desktop): scans `holosync://setup?url=...&lan=...&key=...` to auto-fill Server address, optional Local Wi-Fi address, and Access Key. *(The QR code **never** includes your Sync Passphrase.)*
+2. **Sync Passphrase (`>= 12` chars):** Create your own passphrase on your **first device**. It derives **both** your vault identifier and your E2EE encryption key locally — enter the **exact same passphrase** on your other phones/desktops to share or restore the same library & history.
+3. **Verify setup:** Runs automatically once per credential change (event-driven, `0.0%` idle CPU) and checks reachability, access key, vault status, and server media cache capabilities (`/v1/verify`).
+4. **Server media cache (E2EE):** Unlocks automatically once your server reports a configured Disk or S3/R2 cache. On sync-only servers, the toggle stays dimmed/locked OFF.
 
 ---
 
-## Option A: Deploy Free on Cloudflare Workers + D1
+## Option A: Deploy Free on Cloudflare Workers + D1 (+ Optional R2 Cache)
 
+### Guided Setup (Recommended)
+```bash
+cd worker
+npm install
+npm run setup
+```
+`worker/setup.sh` handles Cloudflare login, D1 creation & schema migration, optional R2 bucket binding for zero-upload `HCC2` (`AES-256-GCM`) caching, optional `SYNC_ACCESS_KEY` secret, deployment, live `/v1/health` + `/v1/verify` check, and prints a scannable **Setup QR** right in your terminal.
+
+### Manual Setup
 1. Install dependencies:
    ```bash
    cd worker
@@ -64,6 +84,26 @@ Once the installer finishes, open **Holo Manga -> More -> Sync** on your devices
    ```bash
    npx wrangler secret put SYNC_ACCESS_KEY
    ```
+
+---
+
+## E2EE Media Cache Backends (`v0.2.0+`)
+
+Phones **never upload images** to the server. On a cache miss, the server fetches upstream once, encrypts the bytes in RAM using **`HCC2` (`AES-256-GCM`)** under a vault-derived cache-only key, stores only ciphertext, and streams it back in a single roundtrip.
+
+| Env Variable | Values / Default | Purpose |
+| --- | --- | --- |
+| `SYNC_CACHE_MODE` | `none` (default), `disk`, `s3` | Selects cache backend (`none` = sync only) |
+| `SYNC_CACHE_DIR` | `./data/cache` | Folder for Local Disk E2EE cache (`SYNC_CACHE_MODE=disk`) |
+| `SYNC_CACHE_MAX_GB` | `10` | Bounded LRU disk cap in GB |
+| `SYNC_CACHE_S3_ENDPOINT` | `https://...` | S3 / Cloudflare R2 endpoint (`SYNC_CACHE_MODE=s3`) |
+| `SYNC_CACHE_S3_BUCKET` | `holo-sync-cache` | Bucket name |
+| `SYNC_CACHE_S3_REGION` | `auto` | Region (`auto` for Cloudflare R2) |
+| `SYNC_CACHE_S3_ACCESS_KEY` | *(required for s3)* | S3 / R2 Access Key ID |
+| `SYNC_CACHE_S3_SECRET_KEY` | *(required for s3)* | S3 / R2 Secret Access Key |
+| `SYNC_PUBLIC_URL` | *(optional)* | Remote URL embedded into `--qr` alongside your local LAN fast-path |
+
+> **Low-RAM hosts:** When `SYNC_LOW_RAM=true`, object caching is capped at 8 MiB and upstream fetches are serialized to stay friendly on routers.
 
 ---
 
@@ -131,8 +171,8 @@ SYNC_LOW_RAM=true SYNC_BIND=192.168.1.1:8787 SYNC_DB=/overlay/holo-sync/holo-syn
 
 *(Bind to your router's LAN IP or WireGuard/Tailscale interface rather than exposing plain HTTP to WAN.)*
 
-### Embedded Rust Cloudflare Tunnel (`feat/libcfd-tunnel` experimental)
-Build with `--features cloudflare-tunnel` (powered by [`libcfd`](https://github.com/apersomany/libcfd)) to expose `holo-sync-server` directly over Cloudflare Edge HTTPS inside the same single binary:
+### Embedded Rust Cloudflare Tunnel (included in unified binary)
+On Linux, macOS, and Android, the unified release binary already includes Cloudflare Tunnel (powered by [`libcfd`](https://github.com/apersomany/libcfd)). On OpenWrt `mipsel_24kc`, use the `-cloudflare` binary (or build with `--features cloudflare-tunnel`):
 - `SYNC_CF_TOKEN`: Cloudflare Zero Trust tunnel connector token (or path to `credentials.json`)
 - `SYNC_CF_QUICK=true`: Temporary `https://*.trycloudflare.com` tunnel for testing (no domain needed)
 - `SYNC_CF_TRANSPORT=auto|http2|quic`: Edge transport (default `auto`)
@@ -142,8 +182,8 @@ Build with `--features cloudflare-tunnel` (powered by [`libcfd`](https://github.
 SYNC_LOW_RAM=true SYNC_BIND=192.168.1.1:8787 SYNC_ACCESS_KEY="my-secret" SYNC_CF_TOKEN="<token>" ./holo-sync-server
 ```
 
-### Embedded Rust Tailscale Mesh (`feat/tailscale-mesh` experimental)
-Build with `--features tailscale-mesh` (powered by [`arkitekt-mesh`](https://github.com/arkitektio/arkitekt-mesh)) for private sync directly over your Tailscale tailnet (`100.x.y.z`) without Go `tailscaled` or a kernel `tun` interface:
+### Embedded Rust Tailscale Mesh (included in unified binary)
+On Linux, macOS, and Android, the unified release binary already includes Tailscale mesh (powered by [`arkitekt-mesh`](https://github.com/arkitektio/arkitekt-mesh)). On OpenWrt `mipsel_24kc`, use the `-tailscale` binary (or build with `--features tailscale-mesh`):
 - `SYNC_TS_ENABLED=true`: Joins the tailnet (also auto-enabled when `SYNC_TS_AUTH_KEY` or `SYNC_TS_CONTROL_URL` is set)
 - `SYNC_TS_AUTH_KEY`: Tailscale auth key (`tskey-auth-...`) for headless first join (or omit and approve the printed login URL once)
 - `SYNC_TS_HOSTNAME`: Node name on your tailnet (default `holo-sync`)
@@ -168,10 +208,13 @@ SYNC_LOW_RAM=true SYNC_BIND=none SYNC_TS_HOSTNAME=holo-router SYNC_TS_AUTH_KEY="
 ---
 
 ## API Overview (`v1`)
-- `GET /v1/health` -> `{ "ok": true, "server": "holo-sync", "version": 1 }`
+- `GET /v1/health` -> `{ ok, server: "holo-sync", version: 1, backend, access_key_required, cache: { enabled, backend, cap_mb, hls_enabled, hls_cap_mb, max_object_bytes, tee_fetch }, episodes_remote }`
+- `GET /v1/verify` -> Rate-limited authenticated setup check returning `{ ok, access_key_ok, vault_status, head_seq, cache_status, cache_error, cache, episodes_remote }` (used by **Verify setup** in Holo Manga)
 - `GET /v1/sync?since=<seq>&device=<id>`
   - Headers: `X-Holo-Vault: <vault_id_hex>`, `Authorization: Bearer <auth_token>` (plus optional `X-Holo-Access`)
   - Returns `{ head_seq, snapshot, deltas }` (if `since == 0` or behind latest snapshot, returns latest encrypted snapshot + only deltas newer than `snapshot.seq`).
 - `POST /v1/sync`
   - Body: `{ device_id, since, deltas: [{ client_id, created_ms, cipher_b64 }], snapshot?: { created_ms, cipher_b64 } }`
   - Deduplicates by `(vault_id, device_id, client_id)` and returns `{ head_seq, acked, snapshot, deltas }` from other devices.
+- `POST /v1/cache/<key>/fetch` & `GET /v1/cache/<key>`
+  - Zero-upload E2EE media cache endpoints (`HCC2` `AES-256-GCM`). On a miss, `POST .../fetch` fetches upstream server-side, validates image magic bytes, encrypts in RAM, stores to Disk or S3/R2, and returns the ciphertext.
