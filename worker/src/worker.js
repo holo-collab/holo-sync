@@ -287,13 +287,137 @@ export default {
     const path = url.pathname.replace(/\/+$/, "") || "/";
 
     if (request.method === "GET" && (path === "/v1/health" || path === "/")) {
+      const cacheOn = Boolean(env.CACHE_BUCKET);
       return json({
         ok: true,
         server: "holo-sync",
         backend: "cloudflare-d1",
         version: 1,
-        cloud_cache: Boolean(env.CACHE_BUCKET),
+        access_key_required: Boolean(env.SYNC_ACCESS_KEY),
+        cloud_cache: cacheOn,
+        cache: {
+          enabled: cacheOn,
+          backend: cacheOn ? "r2" : "none",
+          tee_fetch: cacheOn,
+          hls_enabled: false,
+          max_object_bytes: MAX_CACHE_OBJECT_BYTES,
+          cap_mb: 0,
+          hls_cap_mb: 0,
+        },
+        episodes_remote: false,
       });
+    }
+
+    if (request.method === "GET" && path === "/v1/verify") {
+      const nowMs = Date.now();
+      const ip = clientIp(request);
+      if (isRateLimited(ip, nowMs)) {
+        return err("Too many failed auth attempts; try again later", 429);
+      }
+      const requiredKey = env.SYNC_ACCESS_KEY;
+      const accessReq = Boolean(requiredKey);
+      if (requiredKey) {
+        const provided = request.headers.get("x-holo-access") || "";
+        if (!timingSafeEqualStr(provided, requiredKey)) {
+          recordAuthFailure(ip, nowMs);
+          return json(
+            {
+              ok: false,
+              server: "holo-sync",
+              backend: "cloudflare-d1",
+              version: 1,
+              access_key_required: true,
+              access_key_ok: false,
+              vault_status: "access_key_invalid",
+              error: "Invalid server access key",
+            },
+            403
+          );
+        }
+      }
+      const cacheOn = Boolean(env.CACHE_BUCKET);
+      const cacheCaps = {
+        enabled: cacheOn,
+        backend: cacheOn ? "r2" : "none",
+        tee_fetch: cacheOn,
+        hls_enabled: false,
+        max_object_bytes: MAX_CACHE_OBJECT_BYTES,
+        cap_mb: 0,
+        hls_cap_mb: 0,
+      };
+      const vaultId = (request.headers.get("x-holo-vault") || "").trim().toLowerCase();
+      const authHdr = request.headers.get("authorization") || "";
+      const token = authHdr.startsWith("Bearer ") ? authHdr.slice(7).trim() : "";
+      if (!vaultId || !token) {
+        return json({
+          ok: true,
+          server: "holo-sync",
+          backend: "cloudflare-d1",
+          version: 1,
+          access_key_required: accessReq,
+          access_key_ok: true,
+          vault_status: "missing_passphrase",
+          head_seq: 0,
+          cache: cacheCaps,
+          cache_status: cacheOn ? "ready" : "disabled",
+          cache_error: "",
+          episodes_remote: false,
+        });
+      }
+      if (!validVaultId(vaultId) || token.length < 16) {
+        recordAuthFailure(ip, nowMs);
+        return err("Invalid vault credentials", 400);
+      }
+      const authHash = await sha256Hex(token);
+      const vault = await env.DB
+        .prepare("SELECT auth_hash, head_seq FROM vaults WHERE vault_id = ?1")
+        .bind(vaultId)
+        .first();
+      let ok = true;
+      let status = 200;
+      let vaultStatus = "new_vault";
+      let headSeq = 0;
+      if (vault) {
+        if (timingSafeEqualStr(vault.auth_hash, authHash)) {
+          clearAuthFailures(ip);
+          vaultStatus = "ready";
+          headSeq = Number(vault.head_seq);
+        } else {
+          recordAuthFailure(ip, nowMs);
+          ok = false;
+          status = 401;
+          vaultStatus = "wrong_passphrase";
+        }
+      } else {
+        const policy = newVaultPolicy(env);
+        const allowed = !policy.allowedSet || policy.allowedSet.has(vaultId);
+        let underMax = true;
+        if (policy.maxVaults > 0) {
+          const countRow = await env.DB.prepare("SELECT COUNT(*) AS n FROM vaults").first();
+          underMax = Number(countRow?.n || 0) < policy.maxVaults;
+        }
+        if (!policy.allowNew || !allowed || !underMax) {
+          ok = false;
+          vaultStatus = "new_vault_disabled";
+        }
+      }
+      return json(
+        {
+          ok,
+          server: "holo-sync",
+          backend: "cloudflare-d1",
+          version: 1,
+          access_key_required: accessReq,
+          access_key_ok: true,
+          vault_status: vaultStatus,
+          head_seq: headSeq,
+          cache: cacheCaps,
+          cache_status: cacheOn ? "ready" : "disabled",
+          cache_error: "",
+          episodes_remote: false,
+        },
+        status
+      );
     }
 
     const cacheReq = parseCachePath(path);

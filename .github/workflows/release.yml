@@ -23,17 +23,16 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Build variants
+      - name: Build unified binary
         working-directory: server
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: |
           mkdir -p ../dist
-          cargo build --release --target x86_64-unknown-linux-musl
+          cargo build --release --target x86_64-unknown-linux-musl --features "cloudflare-tunnel,tailscale-mesh"
+          cp target/x86_64-unknown-linux-musl/release/holo-sync-server ../dist/holo-sync-server-linux-x86_64
           cp target/x86_64-unknown-linux-musl/release/holo-sync-server ../dist/holo-sync-server-linux-x86_64-lan
-          cargo build --release --target x86_64-unknown-linux-musl --features tailscale-mesh
           cp target/x86_64-unknown-linux-musl/release/holo-sync-server ../dist/holo-sync-server-linux-x86_64-tailscale
-          cargo build --release --target x86_64-unknown-linux-musl --features cloudflare-tunnel
           cp target/x86_64-unknown-linux-musl/release/holo-sync-server ../dist/holo-sync-server-linux-x86_64-cloudflare
       - uses: actions/upload-artifact@v4
         with:
@@ -48,17 +47,16 @@ jobs:
         with:
           targets: aarch64-unknown-linux-musl
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Build variants
+      - name: Build unified binary
         working-directory: server
         env:
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
           mkdir -p ../dist
-          cargo build --release --target aarch64-unknown-linux-musl
+          cargo build --release --target aarch64-unknown-linux-musl --features "cloudflare-tunnel,tailscale-mesh"
+          cp target/aarch64-unknown-linux-musl/release/holo-sync-server ../dist/holo-sync-server-linux-aarch64
           cp target/aarch64-unknown-linux-musl/release/holo-sync-server ../dist/holo-sync-server-linux-aarch64-lan
-          cargo build --release --target aarch64-unknown-linux-musl --features tailscale-mesh
           cp target/aarch64-unknown-linux-musl/release/holo-sync-server ../dist/holo-sync-server-linux-aarch64-tailscale
-          cargo build --release --target aarch64-unknown-linux-musl --features cloudflare-tunnel
           cp target/aarch64-unknown-linux-musl/release/holo-sync-server ../dist/holo-sync-server-linux-aarch64-cloudflare
       - uses: actions/upload-artifact@v4
         with:
@@ -72,18 +70,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - name: Build macOS arm64 & x86_64 variants
+      - name: Build macOS arm64 & x86_64 unified binaries
         working-directory: server
         run: |
           mkdir -p ../dist
           for t in aarch64-apple-darwin x86_64-apple-darwin; do
             p="macos-arm64"
             [ "$t" = "x86_64-apple-darwin" ] && p="macos-x86_64"
-            cargo build --release --target "$t"
+            cargo build --release --target "$t" --features "cloudflare-tunnel,tailscale-mesh"
+            cp "target/$t/release/holo-sync-server" "../dist/holo-sync-server-$p"
             cp "target/$t/release/holo-sync-server" "../dist/holo-sync-server-$p-lan"
-            cargo build --release --target "$t" --features tailscale-mesh
             cp "target/$t/release/holo-sync-server" "../dist/holo-sync-server-$p-tailscale"
-            cargo build --release --target "$t" --features cloudflare-tunnel
             cp "target/$t/release/holo-sync-server" "../dist/holo-sync-server-$p-cloudflare"
           done
       - uses: actions/upload-artifact@v4
@@ -98,7 +95,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
-      - name: Build Android ARM64 variants
+      - name: Build Android ARM64 unified binary
         working-directory: server
         run: |
           NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME}}"
@@ -107,11 +104,10 @@ jobs:
           export AR_aarch64_linux_android="$TC/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
           mkdir -p ../dist
-          cargo build --release --target aarch64-linux-android
+          cargo build --release --target aarch64-linux-android --features "cloudflare-tunnel,tailscale-mesh"
+          cp target/aarch64-linux-android/release/holo-sync-server ../dist/holo-sync-server-android-arm64
           cp target/aarch64-linux-android/release/holo-sync-server ../dist/holo-sync-server-android-arm64-lan
-          cargo build --release --target aarch64-linux-android --features tailscale-mesh
           cp target/aarch64-linux-android/release/holo-sync-server ../dist/holo-sync-server-android-arm64-tailscale
-          cargo build --release --target aarch64-linux-android --features cloudflare-tunnel
           cp target/aarch64-linux-android/release/holo-sync-server ../dist/holo-sync-server-android-arm64-cloudflare
       - uses: actions/upload-artifact@v4
         with:

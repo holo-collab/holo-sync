@@ -330,16 +330,111 @@ done
 detect_platform
 LAN_IP=$(detect_lan_ip)
 
+# Pre-load existing config so re-running install.sh preserves vault DB, access key & cache settings.
+EXISTING_ENV=""
+EXISTING_ACCESS_KEY=""
+EXISTING_DB=""
+EXISTING_CACHE_MODE=""
+EXISTING_CACHE_DIR=""
+EXISTING_CACHE_MAX_GB=""
+EXISTING_S3_ENDPOINT=""
+EXISTING_S3_BUCKET=""
+EXISTING_S3_REGION=""
+EXISTING_S3_ACCESS_KEY=""
+EXISTING_S3_SECRET_KEY=""
+for _cand in "/etc/holo-sync/holo-sync.env" "$HOME/.config/holo-sync/holo-sync.env" "$HOME/holo-sync/holo-sync.env" "$HOME/Library/Application Support/holo-sync/holo-sync.env"; do
+    if [ -f "$_cand" ]; then
+        EXISTING_ENV="$_cand"
+        break
+    fi
+done
+if [ -n "$EXISTING_ENV" ]; then
+    say "Found existing config at $EXISTING_ENV — preserving vault DB & keys as defaults."
+    _get_env() { sed -n "s/^$1='\(.*\)'\$/\1/p; s/^$1=\"\(.*\)\"\$/\1/p; s/^$1=\([^'\"]*\)\$/\1/p" "$EXISTING_ENV" | head -n1 || true; }
+    EXISTING_ACCESS_KEY=$(_get_env SYNC_ACCESS_KEY)
+    EXISTING_DB=$(_get_env SYNC_DB)
+    EXISTING_CACHE_MODE=$(_get_env SYNC_CACHE_MODE)
+    EXISTING_CACHE_DIR=$(_get_env SYNC_CACHE_DIR)
+    EXISTING_CACHE_MAX_GB=$(_get_env SYNC_CACHE_MAX_GB)
+    EXISTING_S3_ENDPOINT=$(_get_env SYNC_CACHE_S3_ENDPOINT)
+    EXISTING_S3_BUCKET=$(_get_env SYNC_CACHE_S3_BUCKET)
+    EXISTING_S3_REGION=$(_get_env SYNC_CACHE_S3_REGION)
+    EXISTING_S3_ACCESS_KEY=$(_get_env SYNC_CACHE_S3_ACCESS_KEY)
+    EXISTING_S3_SECRET_KEY=$(_get_env SYNC_CACHE_S3_SECRET_KEY)
+elif [ "$OS_KIND" = "openwrt" ] && has_cmd uci && uci -q get holo-sync.main >/dev/null 2>&1; then
+    say "Found existing OpenWrt config (holo-sync.main) — preserving DB & access key as defaults."
+    EXISTING_ACCESS_KEY=$(uci -q get holo-sync.main.access_key 2>/dev/null || true)
+    EXISTING_DB=$(uci -q get holo-sync.main.db 2>/dev/null || true)
+fi
+[ -n "$EXISTING_DB" ] && DB_PATH="${HOLO_SYNC_DB:-$EXISTING_DB}"
+
 say ""
 say "============================================================"
-say "  holo-sync Interactive Setup"
+say "  holo-sync Interactive Setup (3 Steps)"
 say "  Detected: $OS_KIND ($ASSET_PLAT) | LAN IP: $LAN_IP"
 say "============================================================"
 say ""
-say "How do you want to reach your sync server?"
-say "  1) Local Wi-Fi / LAN only        (~1.9 MB, fastest, home Wi-Fi)"
-say "  2) Private anywhere via Tailscale (~3.9 MB, connects over your tailnet)"
-say "  3) Public HTTPS via Cloudflare    (~3.8 MB, free *.trycloudflare.com or domain)"
+say "Step 1/3 — Media Cache Storage (zero-upload E2EE):"
+say "  1) None — Sync only              (recommended for OpenWrt routers / low RAM)"
+say "  2) Local disk cache (E2EE)       (best for NAS / PC / Linux / macOS; LRU GB cap)"
+say "  3) S3 / Cloudflare R2 cache (E2EE) (offload cache to R2 / Backblaze / MinIO)"
+say ""
+
+CACHE_MODE="${HOLO_SYNC_CACHE_MODE:-}"
+while [ -z "$CACHE_MODE" ]; do
+    _def_cm="1"
+    [ "$OS_KIND" = "linux" ] || [ "$OS_KIND" = "macos" ] && _def_cm="2"
+    [ "$EXISTING_CACHE_MODE" = "none" ] && _def_cm="1"
+    [ "$EXISTING_CACHE_MODE" = "disk" ] && _def_cm="2"
+    [ "$EXISTING_CACHE_MODE" = "s3" ] && _def_cm="3"
+    _cpick=$(ask "Choose cache mode (1, 2, or 3)" "$_def_cm")
+    case "$_cpick" in
+        1) CACHE_MODE="none" ;;
+        2) CACHE_MODE="disk" ;;
+        3) CACHE_MODE="s3" ;;
+        *) say "Please enter 1, 2, or 3." ;;
+    esac
+done
+
+CACHE_DIR=""
+CACHE_MAX_GB="10"
+S3_ENDPOINT=""
+S3_BUCKET=""
+S3_REGION="auto"
+S3_ACCESS_KEY=""
+S3_SECRET_KEY=""
+
+if [ "$CACHE_MODE" = "disk" ]; then
+    if [ "$OS_KIND" = "openwrt" ] || [ "$OS_KIND" = "termux" ]; then
+        say "Note: low-RAM mode caps cached objects at 8 MB and serializes upstream fetches."
+    fi
+    if [ -n "$EXISTING_CACHE_DIR" ]; then
+        _def_cd="$EXISTING_CACHE_DIR"
+    elif [ "$OS_KIND" = "openwrt" ]; then
+        _def_cd="/srv/holo-sync/cache"
+    elif [ "$OS_KIND" = "termux" ]; then
+        _def_cd="$HOME/holo-sync/cache"
+    elif [ "$OS_KIND" = "macos" ]; then
+        _def_cd="$HOME/Library/Application Support/holo-sync/cache"
+    else
+        _def_cd="$HOME/.local/share/holo-sync/cache"
+        [ "$(id -u)" -eq 0 ] && _def_cd="/var/lib/holo-sync/cache"
+    fi
+    CACHE_DIR="${HOLO_SYNC_CACHE_DIR:-$(ask "Local cache folder path" "$_def_cd")}"
+    CACHE_MAX_GB="${HOLO_SYNC_CACHE_MAX_GB:-$(ask "Max disk cache size in GB (LRU auto-eviction)" "${EXISTING_CACHE_MAX_GB:-10}")}"
+elif [ "$CACHE_MODE" = "s3" ]; then
+    S3_ENDPOINT="${HOLO_SYNC_S3_ENDPOINT:-$(ask "S3 / R2 endpoint (https://...)" "$EXISTING_S3_ENDPOINT")}"
+    S3_BUCKET="${HOLO_SYNC_S3_BUCKET:-$(ask "Bucket name" "${EXISTING_S3_BUCKET:-holo-sync-cache}")}"
+    S3_REGION="${HOLO_SYNC_S3_REGION:-$(ask "Region" "${EXISTING_S3_REGION:-auto}")}"
+    S3_ACCESS_KEY="${HOLO_SYNC_S3_ACCESS_KEY:-$(ask "S3 Access Key ID" "$EXISTING_S3_ACCESS_KEY")}"
+    S3_SECRET_KEY="${HOLO_SYNC_S3_SECRET_KEY:-$(ask "S3 Secret Access Key" "$EXISTING_S3_SECRET_KEY")}"
+fi
+
+say ""
+say "Step 2/3 — Access Outside Home Network:"
+say "  1) Local Wi-Fi / LAN only"
+say "  2) Private anywhere via Tailscale (connects over your tailnet)"
+say "  3) Public HTTPS via Cloudflare    (free *.trycloudflare.com or domain)"
 say ""
 
 MODE="${HOLO_SYNC_MODE:-}"
@@ -411,11 +506,13 @@ if [ "$MODE" = "3" ]; then
 fi
 
 say ""
-say "--- Server Protection (Access Key & Vault Limit) ---"
+say "Step 3/3 — Server Protection (Access Key & Vault Limit)"
 say "An Access Key locks the door so nobody else who sees your URL"
 say "can store vaults on your device. (Separate from your client Sync Passphrase.)"
 if [ "${HOLO_SYNC_ACCESS_KEY+set}" = "set" ]; then
     ACCESS_KEY="$HOLO_SYNC_ACCESS_KEY"
+elif [ -n "$EXISTING_ACCESS_KEY" ]; then
+    ACCESS_KEY=$(ask "Access Key (Enter to keep existing, or type 'none')" "$EXISTING_ACCESS_KEY")
 else
     DEFAULT_KEY=$(gen_key)
     ACCESS_KEY=$(ask "Access Key (Enter for generated key, or type 'none')" "$DEFAULT_KEY")
@@ -460,7 +557,11 @@ else
     fi
 fi
 
-ASSET_NAME="holo-sync-server-${ASSET_PLAT}-${VARIANT}"
+if [ "$OS_KIND" = "openwrt" ]; then
+    ASSET_NAME="holo-sync-server-${ASSET_PLAT}-${VARIANT}"
+else
+    ASSET_NAME="holo-sync-server-${ASSET_PLAT}"
+fi
 TMP_DIR=$(mktemp -d 2>/dev/null || printf '/tmp/holo-sync-install.%s' "$$")
 mkdir -p "$TMP_DIR"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -469,7 +570,11 @@ say ""
 say "Downloading $ASSET_NAME ..."
 BIN_TMP="$TMP_DIR/$ASSET_NAME"
 if ! download_release_asset "$ASSET_NAME" "$BIN_TMP"; then
-    die "Failed to download $ASSET_NAME from $BASE_URL"
+    # Fallback to legacy per-variant asset name if installing an older release tag.
+    ASSET_NAME="holo-sync-server-${ASSET_PLAT}-${VARIANT}"
+    if ! download_release_asset "$ASSET_NAME" "$BIN_TMP"; then
+        die "Failed to download $ASSET_NAME from $BASE_URL"
+    fi
 fi
 
 SUMS_TMP="$TMP_DIR/SHA256SUMS"
@@ -512,6 +617,18 @@ write_env_file() {
         printf 'SYNC_TS_AUTH_KEY=%s\n' "$(_q "$TS_AUTH_KEY")"
         printf 'SYNC_CF_QUICK=%s\n' "$(_q "$([ "$CF_QUICK" = "1" ] && echo true || echo false)")"
         printf 'SYNC_CF_TOKEN=%s\n' "$(_q "$CF_TOKEN")"
+        printf 'SYNC_LAN_URL=%s\n' "$(_q "http://$LAN_IP:$PORT")"
+        printf 'SYNC_PUBLIC_URL=%s\n' "$(_q "${REMOTE_URL:-}")"
+        printf 'SYNC_CACHE_MODE=%s\n' "$(_q "$CACHE_MODE")"
+        [ -n "$CACHE_DIR" ] && printf 'SYNC_CACHE_DIR=%s\n' "$(_q "$CACHE_DIR")"
+        [ "$CACHE_MODE" = "disk" ] && printf 'SYNC_CACHE_MAX_GB=%s\n' "$(_q "$CACHE_MAX_GB")"
+        if [ "$CACHE_MODE" = "s3" ]; then
+            printf 'SYNC_CACHE_S3_ENDPOINT=%s\n' "$(_q "$S3_ENDPOINT")"
+            printf 'SYNC_CACHE_S3_BUCKET=%s\n' "$(_q "$S3_BUCKET")"
+            printf 'SYNC_CACHE_S3_REGION=%s\n' "$(_q "$S3_REGION")"
+            printf 'SYNC_CACHE_S3_ACCESS_KEY=%s\n' "$(_q "$S3_ACCESS_KEY")"
+            printf 'SYNC_CACHE_S3_SECRET_KEY=%s\n' "$(_q "$S3_SECRET_KEY")"
+        fi
     } >"$_dest"
 }
 
@@ -842,3 +959,13 @@ say "     - Your passphrase identifies AND encrypts your vault end-to-end."
 say "     - Enter the EXACT SAME passphrase + URL on every other device"
 say "       you want to keep in sync or restore onto."
 say "============================================================"
+if [ -n "$REMOTE_URL" ] && [ -n "${ENV_FILE:-}" ] && [ -f "$ENV_FILE" ]; then
+    sed -i "s|^SYNC_PUBLIC_URL=.*|SYNC_PUBLIC_URL='$REMOTE_URL'|" "$ENV_FILE" 2>/dev/null || printf "SYNC_PUBLIC_URL='%s'\n" "$REMOTE_URL" >>"$ENV_FILE"
+fi
+if [ -n "${ENV_FILE:-}" ] && [ -f "$ENV_FILE" ] && [ -x "$BIN_PATH" ]; then
+    say ""
+    sh -c 'set -a; . "'"$ENV_FILE"'"; set +a; exec "'"$BIN_PATH"'" --check' || true
+elif [ -x "$BIN_PATH" ]; then
+    say ""
+    SYNC_DB="$DB_PATH" SYNC_BIND="$BIND_ADDR" SYNC_ACCESS_KEY="$ACCESS_KEY" SYNC_LAN_URL="http://$LAN_IP:$PORT" SYNC_PUBLIC_URL="${REMOTE_URL:-}" SYNC_CACHE_MODE="$CACHE_MODE" SYNC_CACHE_DIR="$CACHE_DIR" SYNC_CACHE_MAX_GB="$CACHE_MAX_GB" SYNC_CACHE_S3_ENDPOINT="$S3_ENDPOINT" SYNC_CACHE_S3_BUCKET="$S3_BUCKET" SYNC_CACHE_S3_REGION="$S3_REGION" SYNC_CACHE_S3_ACCESS_KEY="$S3_ACCESS_KEY" SYNC_CACHE_S3_SECRET_KEY="$S3_SECRET_KEY" "$BIN_PATH" --check || true
+fi

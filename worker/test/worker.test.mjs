@@ -519,3 +519,70 @@ test("Worker tee-fetch fetches upstream, encrypts HCC2 AES-GCM into R2, and serv
     globalThis.fetch = origFetch;
   }
 });
+
+test("health capabilities and /v1/verify checklist states", async () => {
+  const db = makeD1Mock();
+  const r2Mock = { get: async () => null, put: async () => {} };
+  const env = { DB: db, SYNC_ACCESS_KEY: "gate-123", CACHE_BUCKET: r2Mock };
+
+  // Rich health payload
+  const h = await (await worker.fetch(new Request("https://sync.example/v1/health"), env)).json();
+  assert.equal(h.access_key_required, true);
+  assert.equal(h.cache.enabled, true);
+  assert.equal(h.cache.backend, "r2");
+  assert.equal(h.cache.tee_fetch, true);
+  assert.equal(h.episodes_remote, false);
+
+  // Wrong access key -> 403
+  const vBadKey = await worker.fetch(
+    new Request("https://sync.example/v1/verify", { headers: { "x-holo-access": "wrong" } }),
+    env
+  );
+  assert.equal(vBadKey.status, 403);
+
+  // Valid access key, no passphrase yet -> missing_passphrase
+  const vNoPass = await (
+    await worker.fetch(
+      new Request("https://sync.example/v1/verify", { headers: { "x-holo-access": "gate-123" } }),
+      env
+    )
+  ).json();
+  assert.equal(vNoPass.access_key_ok, true);
+  assert.equal(vNoPass.vault_status, "missing_passphrase");
+  assert.equal(vNoPass.cache_status, "ready");
+
+  // New vault
+  const vNew = await (
+    await worker.fetch(
+      new Request("https://sync.example/v1/verify", { headers: headers(TOKEN, { "x-holo-access": "gate-123" }) }),
+      env
+    )
+  ).json();
+  assert.equal(vNew.ok, true);
+  assert.equal(vNew.vault_status, "new_vault");
+
+  // Seed vault, then verify ready vs wrong passphrase
+  await worker.fetch(
+    new Request("https://sync.example/v1/sync", {
+      method: "POST",
+      headers: headers(TOKEN, { "x-holo-access": "gate-123" }),
+      body: JSON.stringify({ device_id: "d1", since: 0, deltas: [], snapshot: { created_ms: 1, cipher_b64: "SNAP" } }),
+    }),
+    env
+  );
+  const vReady = await (
+    await worker.fetch(
+      new Request("https://sync.example/v1/verify", { headers: headers(TOKEN, { "x-holo-access": "gate-123" }) }),
+      env
+    )
+  ).json();
+  assert.equal(vReady.ok, true);
+  assert.equal(vReady.vault_status, "ready");
+  assert.equal(vReady.head_seq, 1);
+
+  const vWrong = await worker.fetch(
+    new Request("https://sync.example/v1/verify", { headers: headers("wrong-passphrase-12345", { "x-holo-access": "gate-123" }) }),
+    env
+  );
+  assert.equal(vWrong.status, 401);
+});

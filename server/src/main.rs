@@ -1,3 +1,4 @@
+mod cache;
 mod s3;
 
 use std::collections::{HashMap, HashSet};
@@ -45,7 +46,7 @@ pub struct AppState {
     low_ram: bool,
     max_body_bytes: usize,
     max_snapshot_chars: usize,
-    cache_s3: Option<Arc<s3::S3CacheConfig>>,
+    cache: Arc<cache::CacheService>,
 }
 
 impl AppState {
@@ -60,7 +61,7 @@ impl AppState {
             low_ram: false,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_snapshot_chars: DEFAULT_MAX_SNAPSHOT_CHARS,
-            cache_s3: None,
+            cache: Arc::new(cache::CacheService::new(cache::CacheBackend::None, false)),
         }
     }
 }
@@ -161,12 +162,16 @@ fn valid_cache_key(key: &str) -> bool {
 
 enum CacheRoute<'a> {
     Get(&'a str),
+    Fetch(&'a str),
     Upload(&'a str),
     Invalid,
 }
 
 fn parse_cache_route(path: &str) -> Option<CacheRoute<'_>> {
     let rest = path.strip_prefix("/v1/cache/")?;
+    if let Some(key) = rest.strip_suffix("/fetch") {
+        return Some(if valid_cache_key(key) { CacheRoute::Fetch(key) } else { CacheRoute::Invalid });
+    }
     if let Some(key) = rest.strip_suffix("/upload") {
         return Some(if valid_cache_key(key) { CacheRoute::Upload(key) } else { CacheRoute::Invalid });
     }
@@ -214,16 +219,33 @@ fn tiny_headers(req: &Request) -> Vec<(String, String)> {
 }
 
 fn into_tiny_response(r: ApiResponse) -> Response<std::io::Cursor<Vec<u8>>> {
-    let mut resp = Response::from_data(r.body)
-        .with_status_code(StatusCode(r.status))
-        .with_header(Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap())
-        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+    let has_ct = r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    let has_cc = r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
+    let mut resp = Response::from_data(r.body).with_status_code(StatusCode(r.status));
+    if !has_ct {
+        resp.add_header(Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap());
+    }
+    if !has_cc {
+        resp.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+    }
     for (k, v) in r.headers {
         if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
             resp.add_header(h);
         }
     }
     resp
+}
+
+fn api_bytes(status: u16, body: Vec<u8>, cache_hdr: &str) -> ApiResponse {
+    ApiResponse {
+        status,
+        body,
+        headers: vec![
+            ("Content-Type".to_string(), "application/octet-stream".to_string()),
+            ("X-Holo-Cache".to_string(), cache_hdr.to_string()),
+            ("Cache-Control".to_string(), if cache_hdr == "HIT" { "private, max-age=3600" } else { "no-store" }.to_string()),
+        ],
+    }
 }
 
 pub fn open_db(path: &Path) -> rusqlite::Result<Connection> {
@@ -404,6 +426,11 @@ enum Preflight {
         auth_hash: String,
         ip: String,
     },
+    NeedCacheFetchBody {
+        vault_id: String,
+        key: String,
+        cache_key_hex: String,
+    },
 }
 
 fn preflight_request(
@@ -418,6 +445,7 @@ fn preflight_request(
     let path = if path.is_empty() { "/" } else { path };
 
     if method == "GET" && (path == "/v1/health" || path == "/") {
+        let caps = state.cache.caps();
         return Preflight::Done(api_json(
             200,
             &serde_json::json!({
@@ -425,7 +453,118 @@ fn preflight_request(
                 "server": "holo-sync",
                 "backend": "sqlite-rust",
                 "version": 1,
-                "cloud_cache": state.cache_s3.is_some(),
+                "access_key_required": state.access_key.as_deref().is_some_and(|k| !k.is_empty()),
+                "cloud_cache": caps.enabled,
+                "cache": caps,
+                "episodes_remote": false,
+            }),
+        ));
+    }
+
+    if method == "GET" && path == "/v1/verify" {
+        let now = now_ms();
+        let ip = client_ip_from(headers, remote_ip);
+        if is_rate_limited(state, &ip, now) {
+            return Preflight::Done(api_err(429, "Too many failed auth attempts; try again later"));
+        }
+        let access_req = state.access_key.as_deref().is_some_and(|k| !k.is_empty());
+        if let Some(required) = state.access_key.as_deref().filter(|k| !k.is_empty()) {
+            let provided = hdr(headers, "x-holo-access").unwrap_or_default();
+            if !timing_safe_eq(provided, required) {
+                record_auth_failure(state, &ip, now);
+                return Preflight::Done(api_json(
+                    403,
+                    &serde_json::json!({
+                        "ok": false,
+                        "server": "holo-sync",
+                        "backend": "sqlite-rust",
+                        "version": 1,
+                        "access_key_required": true,
+                        "access_key_ok": false,
+                        "vault_status": "access_key_invalid",
+                        "error": "Invalid server access key",
+                    }),
+                ));
+            }
+        }
+        let caps = state.cache.caps();
+        let cache_status = if caps.enabled { "ready" } else { "disabled" };
+        let vault_id = hdr(headers, "x-holo-vault").unwrap_or_default().trim().to_ascii_lowercase();
+        let auth = hdr(headers, "authorization").unwrap_or_default();
+        let token = auth.strip_prefix("Bearer ").map(str::trim).unwrap_or("");
+        if vault_id.is_empty() || token.is_empty() {
+            return Preflight::Done(api_json(
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "server": "holo-sync",
+                    "backend": "sqlite-rust",
+                    "version": 1,
+                    "access_key_required": access_req,
+                    "access_key_ok": true,
+                    "vault_status": "missing_passphrase",
+                    "head_seq": 0,
+                    "cache": caps,
+                    "cache_status": cache_status,
+                    "cache_error": "",
+                    "episodes_remote": false,
+                }),
+            ));
+        }
+        if !valid_vault_id(&vault_id) || token.len() < 16 {
+            record_auth_failure(state, &ip, now);
+            return Preflight::Done(api_err(400, "Invalid vault credentials"));
+        }
+        let auth_hash = sha256_hex(token);
+        let conn = state.db.lock().unwrap();
+        let existing: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT auth_hash, head_seq FROM vaults WHERE vault_id = ?1",
+                params![vault_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+        let (ok, status_code, vault_status, head_seq) = match existing {
+            Some((stored_hash, seq)) => {
+                if timing_safe_eq(&stored_hash, &auth_hash) {
+                    clear_auth_failures(state, &ip);
+                    (true, 200, "ready", seq)
+                } else {
+                    record_auth_failure(state, &ip, now);
+                    (false, 401, "wrong_passphrase", 0)
+                }
+            }
+            None => {
+                let allowed = state.allowed_vaults.as_ref().is_none_or(|s| s.contains(&vault_id));
+                let under_max = if state.max_vaults > 0 {
+                    let n: i64 = conn.query_row("SELECT COUNT(*) FROM vaults", [], |r| r.get(0)).unwrap_or(0);
+                    (n as usize) < state.max_vaults
+                } else {
+                    true
+                };
+                if state.allow_new_vaults && allowed && under_max {
+                    (true, 200, "new_vault", 0)
+                } else {
+                    (false, 200, "new_vault_disabled", 0)
+                }
+            }
+        };
+        return Preflight::Done(api_json(
+            status_code,
+            &serde_json::json!({
+                "ok": ok,
+                "server": "holo-sync",
+                "backend": "sqlite-rust",
+                "version": 1,
+                "access_key_required": access_req,
+                "access_key_ok": true,
+                "vault_status": vault_status,
+                "head_seq": head_seq,
+                "cache": caps,
+                "cache_status": cache_status,
+                "cache_error": "",
+                "episodes_remote": false,
             }),
         ));
     }
@@ -456,36 +595,51 @@ fn preflight_request(
         }
         clear_auth_failures(state, &ip);
 
-        let Some(s3) = state.cache_s3.as_deref() else {
+        if !state.cache.is_enabled() {
             return Preflight::Done(api_err(501, "Cloud cache is not configured on this server"));
-        };
+        }
         let now_secs = (now / 1000).max(0) as u64;
-        return Preflight::Done(match (route, method) {
-            (CacheRoute::Invalid, _) => api_err(400, "Invalid cache key"),
-            (CacheRoute::Get(key), "GET") => {
-                let obj_key = format!("v1/{vault_id}/{key}.bin");
-                api_redirect(s3.presign("GET", &obj_key, now_secs))
+        return match (route, method) {
+            (CacheRoute::Invalid, _) => Preflight::Done(api_err(400, "Invalid cache key")),
+            (CacheRoute::Get(key), "GET") => Preflight::Done(match state.cache.get_object(&vault_id, key, now_secs) {
+                cache::CacheFetchResult::HitBytes(b) => api_bytes(200, b, "HIT"),
+                cache::CacheFetchResult::HitRedirect(loc) => api_redirect(loc),
+                cache::CacheFetchResult::NotFound => api_err(404, "Not found"),
+                cache::CacheFetchResult::Error(m) => api_err(501, &m),
+                _ => api_err(500, "Cache read error"),
+            }),
+            (CacheRoute::Fetch(key), "POST") => {
+                let cache_key_hex = hdr(headers, "x-holo-cache-key").unwrap_or_default().trim().to_string();
+                Preflight::NeedCacheFetchBody {
+                    vault_id,
+                    key: key.to_string(),
+                    cache_key_hex,
+                }
             }
             (CacheRoute::Upload(key), "POST") => {
-                if let Some(size) = query_param(raw_url, "size").and_then(|s| s.parse::<usize>().ok()) {
-                    if size > s3.max_object_bytes {
-                        return Preflight::Done(api_err(413, "Cache object exceeds size limit"));
+                if let cache::CacheBackend::S3(ref s3) = state.cache.backend {
+                    if let Some(size) = query_param(raw_url, "size").and_then(|s| s.parse::<usize>().ok()) {
+                        if size > s3.max_object_bytes {
+                            return Preflight::Done(api_err(413, "Cache object exceeds size limit"));
+                        }
                     }
+                    let obj_key = format!("v1/{vault_id}/{key}.bin");
+                    let url = s3.presign("PUT", &obj_key, now_secs);
+                    Preflight::Done(api_json(
+                        200,
+                        &serde_json::json!({
+                            "mode": "presigned",
+                            "url": url,
+                            "expires_in": s3.presign_secs,
+                            "max_bytes": s3.max_object_bytes,
+                        }),
+                    ))
+                } else {
+                    Preflight::Done(api_err(501, "Use /fetch for zero-upload server cache"))
                 }
-                let obj_key = format!("v1/{vault_id}/{key}.bin");
-                let url = s3.presign("PUT", &obj_key, now_secs);
-                api_json(
-                    200,
-                    &serde_json::json!({
-                        "mode": "presigned",
-                        "url": url,
-                        "expires_in": s3.presign_secs,
-                        "max_bytes": s3.max_object_bytes,
-                    }),
-                )
             }
-            _ => api_err(405, "Method not allowed"),
-        });
+            _ => Preflight::Done(api_err(405, "Method not allowed")),
+        };
     }
 
     if path != "/v1/sync" {
@@ -710,6 +864,44 @@ fn finish_post_sync(
     }
 }
 
+#[derive(Deserialize)]
+struct CacheFetchIn {
+    url: String,
+    #[serde(default)]
+    headers: Vec<(String, String)>,
+}
+
+fn finish_post_cache_fetch(
+    vault_id: String,
+    key: String,
+    cache_key_hex: String,
+    body_bytes: Vec<u8>,
+    state: &AppState,
+) -> ApiResponse {
+    if body_bytes.len() > 64 * 1024 {
+        return api_err(413, "Fetch request body too large");
+    }
+    let body: CacheFetchIn = match serde_json::from_slice(&body_bytes) {
+        Ok(b) => b,
+        Err(_) => return api_err(400, "Invalid JSON body"),
+    };
+    let now_secs = (now_ms() / 1000).max(0) as u64;
+    match state.cache.tee_fetch(&vault_id, &key, &cache_key_hex, &body.url, &body.headers, now_secs) {
+        cache::CacheFetchResult::HitBytes(b) => api_bytes(200, b, "HIT"),
+        cache::CacheFetchResult::MissBytes(b) => api_bytes(200, b, "MISS"),
+        cache::CacheFetchResult::HitRedirect(loc) => api_redirect(loc),
+        cache::CacheFetchResult::NotFound => api_err(404, "Not found"),
+        cache::CacheFetchResult::UpstreamFail(m) => ApiResponse {
+            status: 502,
+            body: serde_json::to_vec(&ErrorBody { error: &m }).unwrap_or_default(),
+            headers: vec![("X-Holo-Cache".to_string(), "UPSTREAM-FAIL".to_string())],
+        },
+        cache::CacheFetchResult::TooLarge => api_err(413, "Upstream image exceeds size limit"),
+        cache::CacheFetchResult::BadRequest(m) => api_err(400, &m),
+        cache::CacheFetchResult::Error(m) => api_err(500, &m),
+    }
+}
+
 pub fn handle_request(mut req: Request, state: &AppState) {
     let raw_url = req.url().to_string();
     let method = match *req.method() {
@@ -739,6 +931,19 @@ pub fn handle_request(mut req: Request, state: &AppState) {
                 api_err(400, "Unreadable request body")
             } else {
                 finish_post_sync(vault_id, auth_hash, ip, body_bytes, state)
+            }
+        }
+        Preflight::NeedCacheFetchBody { vault_id, key, cache_key_hex } => {
+            let mut body_bytes = Vec::new();
+            if req
+                .as_reader()
+                .take(65 * 1024)
+                .read_to_end(&mut body_bytes)
+                .is_err()
+            {
+                api_err(400, "Unreadable request body")
+            } else {
+                finish_post_cache_fetch(vault_id, key, cache_key_hex, body_bytes, state)
             }
         }
     };
@@ -873,6 +1078,28 @@ mod cf {
                             {
                                 Ok(r) => r,
                                 Err(_) => api_err(500, "Internal sync error"),
+                            }
+                        }
+                    }
+                    Preflight::NeedCacheFetchBody { vault_id, key, cache_key_hex } => {
+                        let mut body_bytes = Vec::new();
+                        if request
+                            .body
+                            .take(65 * 1024)
+                            .read_to_end(&mut body_bytes)
+                            .await
+                            .is_err()
+                        {
+                            api_err(400, "Unreadable request body")
+                        } else {
+                            let st_post = state.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                finish_post_cache_fetch(vault_id, key, cache_key_hex, body_bytes, &st_post)
+                            })
+                            .await
+                            {
+                                Ok(r) => r,
+                                Err(_) => api_err(500, "Internal cache error"),
                             }
                         }
                     }
@@ -1025,6 +1252,7 @@ mod ts {
             431 => "Request Header Fields Too Large",
             500 => "Internal Server Error",
             501 => "Not Implemented",
+            502 => "Bad Gateway",
             _ => "OK",
         }
     }
@@ -1033,12 +1261,20 @@ mod ts {
         writer: &mut W,
         resp: ApiResponse,
     ) -> std::io::Result<()> {
+        let has_ct = resp.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+        let has_cc = resp.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
         let mut head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
             resp.status,
             reason_phrase(resp.status),
             resp.body.len()
         );
+        if !has_ct {
+            head.push_str("Content-Type: application/json\r\n");
+        }
+        if !has_cc {
+            head.push_str("Cache-Control: no-store\r\n");
+        }
         for (k, v) in &resp.headers {
             head.push_str(k);
             head.push_str(": ");
@@ -1280,6 +1516,42 @@ mod ts {
                 let _ = wr.shutdown().await;
                 return;
             }
+            Preflight::NeedCacheFetchBody { vault_id, key, cache_key_hex } => {
+                if expect_continue {
+                    let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+                    let _ = stream.flush().await;
+                }
+                let max_body = 64 * 1024usize;
+                let (mut rd, mut wr) = tokio::io::split(stream);
+                let mut chained = AsyncReadExt::chain(std::io::Cursor::new(leftover), &mut rd);
+                let body_res = tokio::time::timeout(HTTP_IO_TIMEOUT, async {
+                    if is_chunked {
+                        read_chunked_body(&mut chained, max_body).await
+                    } else if let Some(len) = content_len {
+                        if len > max_body {
+                            return Err(api_err(413, "Fetch request body too large"));
+                        }
+                        let mut body = vec![0u8; len];
+                        chained.read_exact(&mut body).await.map_err(|_| api_err(400, "Incomplete request body"))?;
+                        Ok(body)
+                    } else {
+                        Ok(Vec::new())
+                    }
+                }).await;
+                let r = match body_res {
+                    Ok(Ok(body_bytes)) => {
+                        let st_post = state.clone();
+                        tokio::task::spawn_blocking(move || {
+                            finish_post_cache_fetch(vault_id, key, cache_key_hex, body_bytes, &st_post)
+                        }).await.unwrap_or_else(|_| api_err(500, "Internal cache error"))
+                    }
+                    Ok(Err(err_resp)) => err_resp,
+                    Err(_) => api_err(408, "Request body timeout"),
+                };
+                let _ = write_api_response(&mut wr, r).await;
+                let _ = wr.shutdown().await;
+                return;
+            }
         };
 
         let _ = write_api_response(&mut stream, resp).await;
@@ -1382,7 +1654,312 @@ mod ts {
     }
 }
 
+fn pct_encode_setup(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn build_setup_uri(primary_url: &str, lan_url: &str, access_key: Option<&str>) -> String {
+    let mut parts = vec![format!("url={}", pct_encode_setup(primary_url.trim().trim_end_matches('/')))];
+    let lan = lan_url.trim().trim_end_matches('/');
+    if !lan.is_empty() && lan != primary_url.trim().trim_end_matches('/') {
+        parts.push(format!("lan={}", pct_encode_setup(lan)));
+    }
+    if let Some(k) = access_key.map(str::trim).filter(|k| !k.is_empty()) {
+        parts.push(format!("key={}", pct_encode_setup(k)));
+    }
+    format!("holosync://setup?{}", parts.join("&"))
+}
+
+fn print_qr_terminal(text: &str) {
+    let Ok(code) = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M) else {
+        return;
+    };
+    let size = code.width();
+    let colors = code.to_colors();
+    let quiet = 2usize;
+    let total = size + quiet * 2;
+    let is_dark = |x: usize, y: usize| -> bool {
+        if x < quiet || y < quiet || x >= quiet + size || y >= quiet + size {
+            false
+        } else {
+            colors[(y - quiet) * size + (x - quiet)] == qrcode::Color::Dark
+        }
+    };
+    let mut y = 0;
+    while y < total {
+        let mut line = String::with_capacity(total * 3);
+        for x in 0..total {
+            let tl = !is_dark(x, y);
+            let bl = if y + 1 < total { !is_dark(x, y + 1) } else { true };
+            line.push(match (tl, bl) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            });
+        }
+        println!("{line}");
+        y += 2;
+    }
+}
+
+fn run_check_cli(db_path: &Path, bind: &str, access_key: Option<&str>, cache: &cache::CacheService, low_ram: bool, journal_mode: &'static str, cache_kib: i64) -> i32 {
+    println!("holo-sync completion check");
+    println!("──────────────────────────");
+    let mut all_ok = true;
+    match open_db_with_tuning(db_path, DbTuning { low_ram, cache_kib, journal_mode }) {
+        Ok(conn) => {
+            let ok = conn.execute_batch("CREATE TABLE IF NOT EXISTS _check (x INT); DROP TABLE _check;").is_ok();
+            println!("  [{}] SQLite vault DB writable ({})", if ok { "OK" } else { "FAIL" }, db_path.display());
+            if !ok { all_ok = false; }
+        }
+        Err(e) => {
+            println!("  [FAIL] SQLite vault DB: {e}");
+            all_ok = false;
+        }
+    }
+    if access_key.is_some_and(|k| !k.is_empty()) {
+        println!("  [OK] Access key configured (protects vault creation)");
+    } else {
+        println!("  [WARN] No SYNC_ACCESS_KEY set (LAN-only recommended)");
+    }
+    let now_secs = (now_ms() / 1000).max(0) as u64;
+    match cache.probe(now_secs) {
+        Ok(msg) => println!("  [OK] Media cache: {msg}"),
+        Err(e) => {
+            println!("  [FAIL] Media cache: {e}");
+            all_ok = false;
+        }
+    }
+    let port = bind.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()).unwrap_or(8787);
+    let lan_url = format!("http://127.0.0.1:{port}");
+    let health_ok = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        std::time::Duration::from_millis(400),
+    ).is_ok();
+    println!(
+        "  [{}] Local health listener ({lan_url}/v1/health)",
+        if health_ok { "OK" } else { "INFO" }
+    );
+    let remote = std::env::var("SYNC_PUBLIC_URL").ok().filter(|s| !s.trim().is_empty());
+    let primary = remote.as_deref().unwrap_or(&lan_url);
+    let uri = build_setup_uri(primary, &lan_url, access_key);
+    println!("\nSetup link (no passphrase included):");
+    println!("  {uri}\n");
+    print_qr_terminal(&uri);
+    if all_ok { 0 } else { 1 }
+}
+
+fn default_env_path(args: &[String]) -> PathBuf {
+    for i in 0..args.len() {
+        if args[i] == "--env" {
+            if let Some(p) = args.get(i + 1) {
+                return PathBuf::from(p);
+            }
+        }
+    }
+    if let Ok(p) = std::env::var("HOLO_SYNC_ENV") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    if cfg!(target_os = "macos") {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        PathBuf::from(home).join("Library/Application Support/holo-sync/holo-sync.env")
+    } else if Path::new("/etc/holo-sync/holo-sync.env").exists() {
+        PathBuf::from("/etc/holo-sync/holo-sync.env")
+    } else {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        let termux = PathBuf::from(&home).join("holo-sync/holo-sync.env");
+        if termux.exists() {
+            termux
+        } else {
+            PathBuf::from(home).join(".config/holo-sync/holo-sync.env")
+        }
+    }
+}
+
+fn load_env_map(path: &Path) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return map;
+    };
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let t = t.strip_prefix("export ").unwrap_or(t);
+        if let Some((k, v)) = t.split_once('=') {
+            let v = v.trim().trim_matches('\'').trim_matches('"').replace("'\\''", "'");
+            map.insert(k.trim().to_string(), v);
+        }
+    }
+    map
+}
+
+fn prompt_line(label: &str, default: &str) -> String {
+    use std::io::Write;
+    if default.is_empty() {
+        print!("{label}: ");
+    } else {
+        print!("{label} [{default}]: ");
+    }
+    let _ = std::io::stdout().flush();
+    let mut buf = String::new();
+    let _ = std::io::stdin().read_line(&mut buf);
+    let trimmed = buf.trim();
+    if trimmed.is_empty() {
+        default.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn run_setup_cli(args: &[String]) -> i32 {
+    let env_path = default_env_path(args);
+    let mut map = load_env_map(&env_path);
+    println!("holo-sync interactive setup ({})", env_path.display());
+    println!("Existing vault DB & access key are preserved unless changed.\n");
+
+    let cur_cache = map.get("SYNC_CACHE_MODE").map(String::as_str).unwrap_or("none");
+    let def_c = match cur_cache { "disk" => "2", "s3" | "r2" => "3", _ => "1" };
+    println!("Step 1/3 — Media Cache Storage (zero-upload E2EE):");
+    println!("  1) None — Sync only");
+    println!("  2) Local disk cache (E2EE, LRU GB cap)");
+    println!("  3) S3 / Cloudflare R2 cache (E2EE)");
+    let cpick = prompt_line("Choose cache mode (1, 2, or 3)", def_c);
+    let mode = match cpick.as_str() { "2" => "disk", "3" => "s3", _ => "none" };
+    map.insert("SYNC_CACHE_MODE".into(), mode.into());
+    if mode == "disk" {
+        let def_dir = map.get("SYNC_CACHE_DIR").cloned().unwrap_or_else(|| "./data/cache".into());
+        let def_gb = map.get("SYNC_CACHE_MAX_GB").cloned().unwrap_or_else(|| "10".into());
+        map.insert("SYNC_CACHE_DIR".into(), prompt_line("Local cache folder", &def_dir));
+        map.insert("SYNC_CACHE_MAX_GB".into(), prompt_line("Max cache size (GB)", &def_gb));
+    } else if mode == "s3" {
+        for (k, label, def) in [
+            ("SYNC_CACHE_S3_ENDPOINT", "S3 / R2 endpoint (https://...)", ""),
+            ("SYNC_CACHE_S3_BUCKET", "Bucket name", "holo-sync-cache"),
+            ("SYNC_CACHE_S3_REGION", "Region", "auto"),
+            ("SYNC_CACHE_S3_ACCESS_KEY", "S3 Access Key ID", ""),
+            ("SYNC_CACHE_S3_SECRET_KEY", "S3 Secret Access Key", ""),
+        ] {
+            let cur = map.get(k).map(String::as_str).unwrap_or(def);
+            map.insert(k.into(), prompt_line(label, cur));
+        }
+    }
+
+    println!("\nStep 2/3 — Remote Access:");
+    println!("  1) LAN only  2) Tailscale  3) Cloudflare Tunnel");
+    let def_r = if map.get("SYNC_TS_ENABLED").is_some_and(|v| v == "true") {
+        "2"
+    } else if map.get("SYNC_CF_QUICK").is_some_and(|v| v == "true") || map.get("SYNC_CF_TOKEN").is_some_and(|v| !v.is_empty()) {
+        "3"
+    } else {
+        "1"
+    };
+    let rpick = prompt_line("Choose remote access (1, 2, or 3)", def_r);
+    match rpick.as_str() {
+        "2" => {
+            map.insert("SYNC_TS_ENABLED".into(), "true".into());
+            map.insert("SYNC_CF_QUICK".into(), "false".into());
+            map.insert("SYNC_CF_TOKEN".into(), String::new());
+            let h = map.get("SYNC_TS_HOSTNAME").cloned().unwrap_or_else(|| "holo-sync".into());
+            map.insert("SYNC_TS_HOSTNAME".into(), prompt_line("Tailscale hostname", &h));
+            let ak = map.get("SYNC_TS_AUTH_KEY").cloned().unwrap_or_default();
+            map.insert("SYNC_TS_AUTH_KEY".into(), prompt_line("Tailscale auth key (blank to keep/approve via link)", &ak));
+        }
+        "3" => {
+            map.insert("SYNC_TS_ENABLED".into(), "false".into());
+            let cf = map.get("SYNC_CF_TOKEN").cloned().unwrap_or_default();
+            let tok = prompt_line("Cloudflare Named Tunnel token (blank for Quick Tunnel)", &cf);
+            if tok.is_empty() {
+                map.insert("SYNC_CF_QUICK".into(), "true".into());
+                map.insert("SYNC_CF_TOKEN".into(), String::new());
+            } else {
+                map.insert("SYNC_CF_QUICK".into(), "false".into());
+                map.insert("SYNC_CF_TOKEN".into(), tok);
+            }
+        }
+        _ => {
+            map.insert("SYNC_TS_ENABLED".into(), "false".into());
+            map.insert("SYNC_CF_QUICK".into(), "false".into());
+            map.insert("SYNC_CF_TOKEN".into(), String::new());
+        }
+    }
+
+    println!("\nStep 3/3 — Security:");
+    let cur_key = map.get("SYNC_ACCESS_KEY").cloned().unwrap_or_default();
+    let new_key = prompt_line("Access Key (Enter to keep existing, 'none' to clear)", &cur_key);
+    map.insert("SYNC_ACCESS_KEY".into(), if new_key.eq_ignore_ascii_case("none") { String::new() } else { new_key });
+    let bind = map.entry("SYNC_BIND".into()).or_insert_with(|| "0.0.0.0:8787".into()).clone();
+    let db = map.entry("SYNC_DB".into()).or_insert_with(|| "./data/holo-sync.db".into()).clone();
+
+    if let Some(parent) = env_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut text = String::new();
+    for (k, v) in &map {
+        let esc = v.replace('\'', "'\\''");
+        text.push_str(&format!("{k}='{esc}'\n"));
+        // SAFETY: CLI single-threaded setup before spawning threads.
+        unsafe { std::env::set_var(k, v); }
+    }
+    if let Err(e) = std::fs::write(&env_path, text) {
+        eprintln!("Error writing {}: {e}", env_path.display());
+        return 1;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600));
+    }
+    println!("\nSaved {} — running completion check...\n", env_path.display());
+    let low_ram = env_bool("SYNC_LOW_RAM", false);
+    let cache = match cache::CacheService::from_env(low_ram) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Invalid media cache config: {e}");
+            return 1;
+        }
+    };
+    let code = run_check_cli(
+        Path::new(&db),
+        &bind,
+        map.get("SYNC_ACCESS_KEY").map(String::as_str).filter(|s| !s.is_empty()),
+        &cache,
+        low_ram,
+        if low_ram { "DELETE" } else { "WAL" },
+        if low_ram { 256 } else { 2048 },
+    );
+    println!("\nRestart your holo-sync service to apply changes.");
+    code
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mode_check = args.iter().any(|a| a == "--check");
+    let mode_qr = args.iter().any(|a| a == "--qr");
+    let mode_setup = args.iter().any(|a| a == "--setup");
+    let mode_help = args.iter().any(|a| a == "--help" || a == "-h");
+    if mode_help {
+        println!("holo-sync-server [--setup | --check | --qr | --help]");
+        println!("  --setup [--env FILE]  Interactive reconfigure (preserves DB & access key)");
+        println!("  --check               Verify DB, access key, media cache backend, and print setup QR");
+        println!("  --qr                  Print holosync://setup QR code for current env config");
+        return;
+    }
+    if mode_setup {
+        std::process::exit(run_setup_cli(&args));
+    }
+
     let bind = std::env::var("SYNC_BIND").unwrap_or_else(|_| "0.0.0.0:8787".to_string());
     let db_path: PathBuf = std::env::var("SYNC_DB")
         .map(PathBuf::from)
@@ -1432,26 +2009,51 @@ fn main() {
         .map(|kb| kb.saturating_mul(1024).max(64 * 1024))
         .unwrap_or(if low_ram { LOW_RAM_MAX_SNAPSHOT_CHARS } else { DEFAULT_MAX_SNAPSHOT_CHARS });
 
+    let cache = match cache::CacheService::from_env(low_ram) {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            eprintln!("holo-sync invalid media cache config: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    if mode_qr {
+        let lan_url = std::env::var("SYNC_LAN_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let port = bind.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()).unwrap_or(8787);
+                format!("http://127.0.0.1:{port}")
+            });
+        let primary = std::env::var("SYNC_PUBLIC_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| lan_url.clone());
+        let uri = build_setup_uri(&primary, &lan_url, access_key.as_deref());
+        println!("{uri}");
+        print_qr_terminal(&uri);
+        return;
+    }
+
+    if mode_check {
+        let code = run_check_cli(&db_path, &bind, access_key.as_deref(), &cache, low_ram, journal_mode, cache_kib);
+        std::process::exit(code);
+    }
+
     let conn = open_db_with_tuning(&db_path, DbTuning { low_ram, cache_kib, journal_mode })
         .expect("failed to open sync sqlite db");
     let mut state = AppState::new(conn, access_key);
     state.allow_new_vaults = allow_new_vaults;
     state.max_vaults = max_vaults;
     state.allowed_vaults = allowed_vaults;
-    let cache_s3 = match s3::S3CacheConfig::from_env() {
-        Ok(c) => c.map(Arc::new),
-        Err(e) => {
-            eprintln!("holo-sync invalid S3/R2 cache config: {e}");
-            std::process::exit(1);
-        }
-    };
     state.low_ram = low_ram;
     state.max_body_bytes = max_body_bytes;
     state.max_snapshot_chars = max_snapshot_chars;
-    if cache_s3.is_some() {
-        eprintln!("holo-sync cloud cache: S3/R2 presigned redirect enabled");
+    let caps = cache.caps();
+    if caps.enabled {
+        eprintln!("holo-sync media cache enabled: backend={} tee_fetch={} max_obj={}MB", caps.backend, caps.tee_fetch, caps.max_object_bytes / (1024 * 1024));
     }
-    state.cache_s3 = cache_s3;
+    state.cache = cache;
 
     let cf_token = std::env::var("SYNC_CF_TOKEN").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let cf_quick = env_bool("SYNC_CF_QUICK", false);
@@ -1903,6 +2505,36 @@ mod tests {
     }
 
     #[test]
+    fn verify_endpoint_reports_access_vault_and_cache_caps() {
+        let conn = open_db_in_memory().unwrap();
+        let mut state = AppState::new(conn, Some("gate-xyz".into()));
+        let dir = std::env::temp_dir().join(format!("holo-sync-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let disk = cache::DiskCache::open(dir.clone(), 1024 * 1024, 1024 * 1024).unwrap();
+        state.cache = Arc::new(cache::CacheService::new(cache::CacheBackend::LocalDisk(Arc::new(disk)), false));
+
+        // Wrong access key -> 403
+        let r1 = match preflight_request("GET", "/v1/verify", &[("X-Holo-Access".into(), "nope".into())], None, Some("127.0.0.1"), &state) {
+            Preflight::Done(r) => r,
+            _ => panic!("expected Done"),
+        };
+        assert_eq!(r1.status, 403);
+
+        // Correct access key, missing passphrase -> 200 missing_passphrase
+        let r2 = match preflight_request("GET", "/v1/verify", &[("X-Holo-Access".into(), "gate-xyz".into())], None, Some("127.0.0.1"), &state) {
+            Preflight::Done(r) => r,
+            _ => panic!("expected Done"),
+        };
+        assert_eq!(r2.status, 200);
+        let s2 = String::from_utf8(r2.body).unwrap();
+        assert!(s2.contains("\"vault_status\":\"missing_passphrase\""), "{s2}");
+        assert!(s2.contains("\"backend\":\"disk\""), "{s2}");
+        assert!(s2.contains("\"tee_fetch\":true"), "{s2}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cloud_cache_presigned_endpoints_enforce_vault_auth_and_size() {
         let conn = open_db_in_memory().unwrap();
         let mut state = AppState::new(conn, None);
@@ -1916,7 +2548,7 @@ mod tests {
             60,
         )
         .unwrap();
-        state.cache_s3 = Some(Arc::new(s3));
+        state.cache = Arc::new(cache::CacheService::new(cache::CacheBackend::S3(Arc::new(s3)), false));
 
         // 1. Health advertises cloud_cache: true
         let h = match preflight_request("GET", "/v1/health", &[], None, Some("127.0.0.1"), &state) {
